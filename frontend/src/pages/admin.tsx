@@ -30,7 +30,6 @@ import {
 
 import { Logo } from "@/components/logo"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { AnimatedCounter } from "@/components/ui/animated-counter"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -94,6 +93,7 @@ import {
   type Turn,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { Breakdown, OverallStats } from "./admin-insights"
 
 type Person = Overview["rows"][number]
 type Category = Overview["categories"][number]
@@ -101,7 +101,7 @@ export const CARD = "rounded-3xl shadow-card ring-0"
 export const rise = (i: number) => ({ "--i": i }) as React.CSSProperties
 
 /** "8:56 PM" for today, "Dec 5" otherwise; the full date is in the tooltip. */
-const shortDate = (iso: string | null) => {
+export const shortDate = (iso: string | null) => {
   if (!iso) return "–"
   const d = new Date(iso)
   return d.toDateString() === new Date().toDateString()
@@ -309,13 +309,6 @@ export function AdminOverview() {
 
   if (!o) return <Spinner className="mt-10 text-muted-foreground" />
 
-  const stats: [string, number | null, string?][] = [
-    ["People", o.totals.people],
-    ["Answers", o.totals.answers],
-    ["Answers of 25+ words", o.totals.over25, "%"],
-    ["Spoken", o.totals.voice, "%"],
-    ["AI follow-ups", o.totals.follow_ups],
-  ]
   const signedUp = o.rows.filter((r) => r.password_set_at).length
 
   return (
@@ -328,25 +321,10 @@ export function AdminOverview() {
         </p>
       </header>
 
-      {/* One strip, not five boxes: the numbers read as a set. */}
-      <Card className={cn(CARD, "animate-rise py-0")} style={rise(1)}>
-        <dl className="grid grid-cols-2 divide-border sm:grid-cols-5 sm:divide-x">
-          {stats.map(([k, v, suffix]) => (
-            <div key={k} className="px-5 py-4">
-              <dt className="text-xs text-muted-foreground">{k}</dt>
-              <dd className="mt-1 text-2xl font-medium tracking-tight tabular-nums">
-                {v == null ? (
-                  "–"
-                ) : (
-                  <AnimatedCounter value={v} suffix={suffix} />
-                )}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      </Card>
+      <OverallStats o={o} />
+      <Breakdown o={o} />
 
-      <section className="animate-rise" style={rise(2)}>
+      <section className="animate-rise" style={rise(4)}>
         <div className="flex flex-wrap items-end justify-between gap-4">
           <h2 className="font-heading text-2xl">People</h2>
           <AddPerson onAdded={reload} />
@@ -396,7 +374,7 @@ export function AdminOverview() {
 
       <section
         className="grid animate-rise gap-6 lg:grid-cols-2"
-        style={rise(3)}
+        style={rise(5)}
       >
         <CategoryCoverage o={o} onChanged={reload} />
         <Card className={cn(CARD, "self-start")}>
@@ -1589,7 +1567,10 @@ export function AdminCompare() {
             aria-label="Category"
             options={[
               { value: "", label: "All categories" },
-              ...(o?.categories ?? []).map((x) => ({ value: x.id, label: x.name })),
+              ...(o?.categories ?? []).map((x) => ({
+                value: x.id,
+                label: x.name,
+              })),
             ]}
           />
         )}

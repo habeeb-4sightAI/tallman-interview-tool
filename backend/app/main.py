@@ -458,6 +458,14 @@ async def admin_rep(rep_id: str):
     return out
 
 
+@app.get("/api/admin/stats", dependencies=adm)
+async def admin_stats(scope: str = ""):
+    out = await admin.stats(scope)
+    if out is None:
+        raise HTTPException(404, "Not found")
+    return out
+
+
 @app.get("/api/admin/questions", dependencies=adm)
 async def admin_questions():
     return await admin.questions()

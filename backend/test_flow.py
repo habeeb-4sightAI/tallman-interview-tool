@@ -335,6 +335,19 @@ with TestClient(app) as c:
     o = c.get("/api/admin/overview").json()
     assert o["totals"]["people"] == 2 and o["rows"][0]["sections_done"] == 1 and o["rows"][0]["password_set_at"]
     assert "password_hash" not in json.dumps(o) and "login" not in o["rows"][0]
+    ins = o["insights"]
+    assert ins["funnel"]["added"] == 2 and ins["funnel"]["started"] >= 1 and ins["funnel"]["signed_up"] >= 1
+    assert ins["active_7d"] >= 1 and ins["answers_7d"] > 0 and ins["skipped"] >= 1
+    st = c.get("/api/admin/stats").json()
+    assert st["scope"] == "" and any(x["started"] for x in st["categories"])
+    busy = next(x for x in st["categories"] if x["started"])
+    one = c.get(f"/api/admin/stats?scope={busy['id']}").json()
+    assert one["label"] == busy["name"] and one["summary"]["answers"] == busy["answers"]
+    assert one["parts"] and one["parts"][0]["id"].startswith("C") and one["people"]
+    gen = c.get("/api/admin/stats?scope=general").json()
+    assert gen["sections_total"] >= 1 and any(x["done"] for x in gen["parts"]) and gen["people"][0]["sections_done"] >= 1
+    assert all(x["started"] >= x["done"] for x in gen["parts"])
+    assert c.get("/api/admin/stats?scope=cat_nope").status_code == 404
     csv_text = c.get("/api/admin/export?format=csv&question_id=G1").text
     assert csv_text.count("\r\n") == 8, csv_text  # header + 7 G1 turns
     assert "Also municipal" not in csv_text and '"Contractors mostly."' in csv_text

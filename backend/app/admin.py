@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from . import ai, invites, settings
 from . import db as D
@@ -27,6 +27,124 @@ def _thread_words(turns: list[dict]) -> list[dict]:
 
 def _pct(part: int, whole: int) -> int | None:
     return round(part / whole * 100) if whole else None
+
+
+def _avg(xs: list[int]) -> int | None:
+    return round(sum(xs) / len(xs)) if xs else None
+
+
+def _insights(reps, rows, turns) -> dict:
+    """Overall participation: the funnel from added to finished, and recent activity."""
+    week = datetime.now(UTC) - timedelta(days=7)
+    mains = [t for t in turns if t["turn_type"] == "main"]
+    return {
+        "funnel": {
+            "added": len(reps),
+            "invited": sum(bool(r.get("invited_at") or r.get("password_set_at")) for r in reps),
+            "signed_up": sum(bool(r.get("password_set_at")) for r in reps),
+            "started": len({t["rep_id"] for t in mains}),
+            "general_done": sum(r["general_done"] for r in rows),
+            "in_category": sum(r["cats_started"] > 0 for r in rows),
+        },
+        "active_7d": sum(bool(r.get("last_active_at")) and r["last_active_at"] >= week for r in reps),
+        "answers_7d": sum(t["answer_status"] == "answered" and _at(t) >= week for t in turns),
+        "skipped": sum(t["answer_status"] == "skipped" for t in mains),
+        "dont_know": sum(t["answer_status"] == "dont_know" for t in mains),
+    }
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _at(t: dict) -> datetime:
+    return t.get("answered_at") or _EPOCH
+
+
+def _summary(turns: list[dict], done: set[str]) -> dict:
+    """The same numbers for any slice of turns: people, answers and how they answered.
+    `done` = people who confirmed (finished) this slice."""
+    week = datetime.now(UTC) - timedelta(days=7)
+    mains = [t for t in turns if t["turn_type"] == "main"]
+    answered = [t for t in turns if t["answer_status"] == "answered"]
+    threads = _thread_words(turns)
+    started = {t["rep_id"] for t in mains}
+    last = max((_at(t) for t in mains), default=None)
+    return {
+        "started": len(started),
+        "done": len(done & started),
+        "in_progress": len(started - done),
+        "active_7d": len({t["rep_id"] for t in mains if _at(t) >= week}),
+        "answers": len(answered),
+        "avg_words": _avg([x["words"] for x in threads]),
+        "over25": _pct(sum(x["words"] >= 25 for x in threads), len(threads)),
+        "voice": _pct(sum(bool(t.get("input_mode")) and t["input_mode"] != "typed" for t in answered), len(answered)),
+        "skipped": sum(t["answer_status"] == "skipped" for t in mains),
+        "dont_know": sum(t["answer_status"] == "dont_know" for t in mains),
+        "follow_ups": sum(t["turn_type"] == "follow_up" for t in turns),
+        "last_at": last if last and last > _EPOCH else None,
+    }
+
+
+async def stats(scope: str) -> dict | None:
+    """The overview's breakdown. scope "" = one row per category; "general" = the general
+    interview by section; a category id = that category by question. Both of the latter
+    also list the people in it. None if the category doesn't exist."""
+    proj = {"question_text": 0, "answer_text": 0, "stt_text": 0}
+    names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
+
+    if not scope:
+        turns = await D.db.turns.find({"category_id": {"$ne": None}}, proj).to_list()
+        confs = await D.db.confirmations.find({"category_id": {"$ne": None}}, {"rep_id": 1, "category_id": 1}).to_list()
+        rows = []
+        for c in await D.db.categories.find().sort("name", 1).to_list():
+            mine = [t for t in turns if t["category_id"] == c["_id"]]
+            done = {x["rep_id"] for x in confs if x["category_id"] == c["_id"]}
+            rows.append({"id": c["_id"], "name": c["name"], **_summary(mine, done)})
+        return {"scope": "", "categories": rows}
+
+    if scope == "general":
+        cid, label = None, "General interview"
+    else:
+        cat = await D.db.categories.find_one({"_id": scope})
+        if not cat:
+            return None
+        cid, label = scope, cat["name"]
+    turns = await D.db.turns.find({"category_id": cid}, proj).to_list()
+    confs = await D.db.confirmations.find({"category_id": cid}, {"rep_id": 1, "section": 1}).to_list()
+
+    if cid is None:
+        sections = await _asked_sections()
+        by_rep: dict[str, set] = {}
+        for x in confs:
+            by_rep.setdefault(x["rep_id"], set()).add(x["section"])
+        live = {x["id"] for x in sections}
+        done = {r for r, secs in by_rep.items() if sections and live <= secs}
+        parts = [{
+            "id": x["id"], "name": x["title"],
+            **_summary([t for t in turns if section_of(t["question_id"]) == x["id"]],
+                       {c["rep_id"] for c in confs if c["section"] == x["id"]}),
+        } for x in sections]
+        progress = {r: len(secs & live) for r, secs in by_rep.items()}
+        total = len(sections)
+    else:
+        done = {x["rep_id"] for x in confs}
+        texts = {q["question_id"]: q["text"] async for q in D.db.questions.find(
+            {"question_id": {"$regex": "^C"}}, {"question_id": 1, "text": 1, "active": 1}).sort("active", 1)}
+        qids = sorted({t["question_id"] for t in turns if t["turn_type"] == "main"},
+                      key=lambda q: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", q)])
+        parts = [{"id": q, "name": texts.get(q, q),
+                  **_summary([t for t in turns if t["question_id"] == q], set())} for q in qids]
+        progress, total = {}, None
+
+    people = []
+    for rid in {t["rep_id"] for t in turns if t["turn_type"] == "main"}:
+        s = _summary([t for t in turns if t["rep_id"] == rid], done)
+        people.append({"id": rid, "name": names.get(rid, "Removed person"), "done": rid in done,
+                       "sections_done": progress.get(rid, 0) if total is not None else None,
+                       **{k: s[k] for k in ("answers", "avg_words", "skipped", "dont_know", "last_at")}})
+    people.sort(key=lambda p: (not p["done"], -p["answers"], p["name"]))
+    return {"scope": scope, "label": label, "summary": _summary(turns, done),
+            "sections_total": total, "parts": parts, "people": people}
 
 
 async def overview() -> dict:
@@ -55,6 +173,7 @@ async def overview() -> dict:
             "last_active_at": r.get("last_active_at"),
             "sections_done": len({c["section"] for c in rconfs if not c["category_id"]}),
             "sections_started": len({section_of(t["question_id"]) for t in mains if not t["category_id"]}),
+            "general_done": part_a > 0 and len({c["section"] for c in rconfs if not c["category_id"]}) >= part_a,
             "cats_done": len({c["category_id"] for c in rconfs if c["category_id"]}),
             "cats_started": len({t["category_id"] for t in mains if t["category_id"]}),
             "answered": len(th),
@@ -64,6 +183,7 @@ async def overview() -> dict:
 
     answered = [t for t in turns if t["answer_status"] == "answered"]
     return {
+        "insights": _insights(reps, rows, turns),
         "can_send_email": invites.smtp_ready(),
         "rows": rows,
         "part_a": part_a,

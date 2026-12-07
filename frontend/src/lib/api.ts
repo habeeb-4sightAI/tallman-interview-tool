@@ -140,6 +140,20 @@ export type Overview = {
     done: number
     answers: number
   }[]
+  insights: {
+    funnel: {
+      added: number
+      invited: number
+      signed_up: number
+      started: number
+      general_done: number
+      in_category: number
+    }
+    active_7d: number
+    answers_7d: number
+    skipped: number
+    dont_know: number
+  }
   totals: {
     people: number
     answers: number
@@ -148,6 +162,43 @@ export type Overview = {
     follow_ups: number
   }
 }
+
+export type StatSummary = {
+  started: number
+  done: number
+  in_progress: number
+  active_7d: number
+  answers: number
+  avg_words: number | null
+  over25: number | null
+  voice: number | null
+  skipped: number
+  dont_know: number
+  follow_ups: number
+  last_at: string | null
+}
+
+/** GET /admin/stats: scope "" lists categories; "general" or a category id gives detail. */
+export type Stats =
+  | { scope: ""; categories: ({ id: string; name: string } & StatSummary)[] }
+  | {
+      scope: string
+      label: string
+      summary: StatSummary
+      sections_total: number | null
+      parts: ({ id: string; name: string } & StatSummary)[]
+      people: {
+        id: string
+        name: string
+        done: boolean
+        sections_done: number | null
+        answers: number
+        avg_words: number | null
+        skipped: number
+        dont_know: number
+        last_at: string | null
+      }[]
+    }
 
 export type InvitePreview = {
   to: string
