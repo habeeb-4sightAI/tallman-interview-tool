@@ -1,0 +1,79 @@
+# Tallman Discovery — interview tool (TLMN-SPEC-001 v1)
+
+- `backend/` — FastAPI + MongoDB. Interview loop, OpenRouter calls (follow-up decision, speech-to-text), admin API.
+- `frontend/` — React + TypeScript (Vite), shadcn/ui + rare-ui components, Vercel AI SDK `useChat` for the interview chat.
+
+## Run locally
+
+Needs MongoDB running locally, `uv`, and `pnpm`.
+
+1. `cp backend/.env.example backend/.env` and set `OPENROUTER_API_KEY` and `ADMIN_KEY`.
+2. Backend: `cd backend && uv run uvicorn app.main:app --reload --port 8000`
+3. Frontend: `cd frontend && pnpm install && pnpm dev` → http://localhost:5173
+
+Admin: http://localhost:5173/admin (sign in with `ADMIN_KEY`). Add people (name + email), then **Send invite**: the email has a one-time link to set a password. After that, people sign in at the app address with email + password (stays signed in 30 days). Forgotten password: **Reset password** in admin, then send the new link. Each person's ⋯ menu also has **Edit details** (name, role, email) and **Remove person**; each category's ⋯ menu has **Rename** and **Remove category**. Removing deletes the answers and recordings that go with it, after a typed confirmation.
+
+Categories: load the 33 categories and their subcategories from Tallman's placement workbook (run again whenever the sheet changes; ids and answers are kept):
+
+`cd backend && uv run --with openpyxl python load_categories.py "../Tallman-Subcategory-Placement (1).xlsx"`
+
+Voice mode: in the interview, **Talk** (shown while the answer box is empty) opens a hands-free conversation. The interviewer speaks each question (the voice model and voice name in admin **Settings**, OpenRouter text-to-speech; the browser's own voice if that fails), listens, and sends the answer after a short pause. Speech is detected in the browser by the Silero VAD model (`frontend/public/vad/`, copied from `node_modules/@ricky0123/vad-web/dist/`; copy again after upgrading that package), so silence and background noise are never sent. Recordings are saved exactly as with the mic button. If it can't understand, or the connection drops, it says so out loud and asks again (those sentences are in **Settings** too).
+
+One-process mode: `cd frontend && pnpm build`, then the backend also serves the app at http://localhost:8000.
+
+## How the interviewer talks
+
+Each message from the person goes to one model call (`ai.converse`) that works out what they meant: an answer, a refusal, "I don't know", a request to clarify or repeat, a question about the interview, small talk, or "let's stop". The model words one short spoken line; code keeps the question list, its exact wording, the follow-up limits and every saving rule (`interview._reply`). The model's instructions are the active version of the prompt in the `prompts` collection, edited in the admin **Prompt** screen. Things said that are not answers are saved as asides and never counted. Questions about the interview are answered from fixed sentences (the **Answers about the interview** settings), not by the model.
+
+## What the admin can change (no rebuild)
+
+Everything an admin may want to change lives in MongoDB. The code holds only the starting values, copied in on the first start; after that the database is the master, and editing the starting files changes nothing in a running install. Changes apply on the very next turn.
+
+**Questions** screen. Part A sections and their questions (`questions.py` is only the starting set). The category module is the one fixed Part B section.
+
+- **Sections** can be added, renamed, moved up or down, and removed once they hold no questions (removed ones included). A section with no active questions is hidden from interviewees and skipped when moving to the next part.
+- **Add** a question to a Part A section, to every category, or to one single category. A category's own questions are asked after the shared ones. Adding a question to a part someone already finished shows that part as in progress again, and opening it asks just the new question.
+- **Move** a question up or down to change the asking order. A category's own questions only move among themselves.
+- **Edit** changes the wording or the flags. If anyone has already answered the question, or has it on screen right now, new wording becomes a new version and the earlier answers keep the wording they were given. If nobody has, the wording is simply replaced.
+- **Remove** deletes a question nobody has been asked. A question with answers is kept with its answers (they stay in the export) and is just no longer asked; it can be put back with **Restore**.
+
+**Prompt** screen. The instructions the interviewer model gets, with an example of the message it receives each turn. The `prompts` collection is the prompt master: every save is a new version, only one is active, and old versions are never changed or deleted. Saving it empty goes back to the starting text in `ai.py` (as a new version). Each answer the model looked at records the prompt version it used (`prompt_version`, also in the export). The prompt only changes how the model reads answers and words its line; it cannot change the question list, the follow-up limits or the fixed answers about the interview.
+
+**Settings** screen, in groups:
+
+- **What the interviewer says**: the greetings and every fixed sentence (the detail nudge, after Skip or I don't know, repeat, clarify, goodbye, the read-back and done lines).
+- **Answers about the interview**: the exact sentences said when someone asks how long it takes, who reads it, and so on.
+- **Voice mode**: what is said when voice mode can't understand or loses the line, the nudge, and how long it waits before nudging.
+- **Limits**: words for a full answer, follow-ups and side remarks per question, and the length that is always an answer.
+- **AI models**: the OpenRouter ids for the interviewer, speech to text and the voice, and the voice name. `DECISION_MODEL`, `STT_MODEL`, `TTS_MODEL`, `TTS_VOICE` and `INVITE_SIGNATURE` in `.env` are only the starting values.
+- **Invite email**: subject, body and signature. The body must keep `{setup_link}`.
+- **Words the interviewer never says**: if the model's line contains one, the line is dropped.
+
+Placeholders such as `{first_name}` or `{total}` are filled in by plain replacement, so a stray brace in an edited sentence is shown as typed and never breaks a turn.
+
+What stays in code or `.env`, on purpose: secrets and connection settings (`.env`), because they must never show in the admin; the sign-in rules (`auth.py`), because a typo there could lock everyone out or weaken sign-in; the reply kinds and the JSON schema the model must answer in, the layout of the message it gets each turn and the guard against speech-to-text reading its vocabulary back, because the code depends on their exact shape; and the error messages and export columns, which other code and spreadsheets rely on.
+
+## Collections
+
+Master data, set up and edited by the admin:
+
+- `reps`: the people interviewed, their invite link and sign-in details.
+- `categories`: product categories and their subcategories.
+- `sections`: the Part A sections, their titles and order.
+- `questions`: every question, one document per wording version, with its section, order, flags and whether it is asked.
+- `prompts`: the interviewer prompt, one document per saved version; one is active.
+- `settings`: the values saved in the Settings screen (only those that differ from the starting value).
+
+Transaction data, written as people use the tool:
+
+- `sessions`: one per sitting, with the question waiting on screen.
+- `turns`: every question asked and what was said back, with the wording, versions and model used.
+- `confirmations`: each read-back a person confirmed, with any edit they added.
+- `audio.files` / `audio.chunks`: the voice recordings (GridFS).
+- `auth_sessions`: who is signed in where; expired ones are removed by MongoDB.
+
+## Check
+
+`cd backend && uv run python test_flow.py` — runs the whole interview loop and admin API against a throwaway database (no OpenRouter calls).
+
+`cd backend && uv run python eval_conversation.py` — sends about 20 real sentences to the real model and checks each is understood correctly (small OpenRouter cost). It uses the starting prompt in `ai.py` and the starting settings, not the versions saved in the admin.

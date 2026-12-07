@@ -1,0 +1,891 @@
+"""End-to-end check of the interview loop and admin API against a throwaway database.
+
+Run: uv run python test_flow.py   (needs local MongoDB; no OpenRouter calls are made)
+"""
+
+import json
+import os
+from datetime import UTC, datetime
+
+os.environ["MONGODB_DB"] = "tallman_discovery_selftest"
+os.environ["ADMIN_KEY"] = "selftest-key"
+
+import httpx  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from pymongo import MongoClient  # noqa: E402
+
+from app import admin, ai, interview, settings  # noqa: E402
+from app import db as D  # noqa: E402
+from app.main import app  # noqa: E402
+from app.questions import C as C_TEXT  # noqa: E402
+from app.questions import G as G_TEXT  # noqa: E402
+
+sync = MongoClient(os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017"))
+sync.drop_database("tallman_discovery_selftest")
+tdb = sync["tallman_discovery_selftest"]
+tdb.reps.insert_one({"_id": "rep_t", "name": "Test Person", "role": None, "invite_token": "tok",
+                     "created_at": None, "last_active_at": None})
+tdb.categories.insert_one({"_id": "cat_001", "name": "Sample category", "subcategories": ["Hand cutters", "Ratchet cutters"]})
+
+# Scripted model: each call is recorded and pops the next reply (or raises).
+# A call with nothing scripted is still recorded, so `chat` fails it instead of the interview swallowing it.
+script: list = []
+calls: list[dict] = []
+
+
+async def fake_converse(question, main_question, thread, latest, category, thin, follow_ups_left, **kw):
+    calls.append({"question": question, "main": main_question, "thread": thread, "latest": latest,
+                  "category": category, "thin": thin, "left": follow_ups_left, **kw})
+    step = script.pop(0)
+    if isinstance(step, Exception):
+        raise step
+    return ai._checked(step, kw["never_say"])  # the same checks the real converse applies
+
+
+def said(kind="answer", say="", follow_up="", fact="none"):
+    return {"kind": kind, "say": say, "follow_up": follow_up, "fact": fact}
+
+
+NEVER = settings.default("guard.praise").splitlines()
+MORE_DETAIL, BYE = settings.default("say.more_detail"), settings.default("say.bye")
+
+
+def checked(out):
+    return ai._checked(out, NEVER)
+
+
+# The model's line is checked before it is spoken: no praise for an answer, no question in it; small talk may say "nice".
+assert checked(said("answer", "Nice, voltage first."))["say"] == "" and checked(said("answer", "And then?"))["say"] == ""
+assert checked(said("off_topic", "It sure is a nice day."))["say"] == "It sure is a nice day."
+assert checked(said("decline", "No problem.", follow_up="Why not?"))["follow_up"] == "", "a follow-up only after an answer"
+
+# Speech-to-text reading the vocabulary prompt back on silent audio is dropped; real answers are kept.
+VOCAB = ["Tallman", "Fall Protection", "Climbing Gear", "Anchoring", "Blocks", "Cable Preparation", "Crimpers", "Cutters"]
+assert ai.echoes_vocabulary("Tallman, Fall Protection, Climbing Gear, Anchoring, Blocks, Cable Preparation, Crimpers", VOCAB)
+assert ai.echoes_vocabulary("Vocabulary: Tallman.", VOCAB) and ai.echoes_vocabulary("Tallman", VOCAB)
+assert ai.echoes_vocabulary("Climbing gear, anchoring, blocks, cable preparation, crimpers, cutters", VOCAB)
+for real in ["Fall Protection.", "Crimpers and cutters", "Fall protection, climbing gear and anchoring",
+             "I've been at Tallman five years.", "They called about a harness."]:
+    assert not ai.echoes_vocabulary(real, VOCAB), real
+
+ai.converse = fake_converse
+
+
+def send(c, sid, mid, text, action="answer"):
+    r = c.post(f"/api/sessions/{sid}/chat", json={"message": {
+        "id": mid, "text": text, "action": action, "input_mode": "typed", "audio_ids": [], "stt_text": None}})
+    assert r.status_code == 200, r.text
+    assert r.headers["x-vercel-ai-ui-message-stream"] == "v1"
+    lines = [ln for ln in r.text.split("\n\n") if ln]
+    assert all(ln.startswith("data: ") for ln in lines) and lines[-1] == "data: [DONE]"
+    start = json.loads(lines[0][6:])
+    delta = json.loads(lines[2][6:])
+    assert start["type"] == "start" and delta["type"] == "text-delta"
+    return start["messageMetadata"], delta["delta"]
+
+
+def chat(c, sid, mid, text, *steps, action="answer"):
+    """One message with the model's scripted replies: every reply used, and no other model call."""
+    script[:], calls[:] = list(steps), []
+    out = send(c, sid, mid, text, action)
+    assert not script and len(calls) == len(steps), (mid, script, calls)
+    return out
+
+
+class Browser:
+    """A second browser on the same client: its own cookie jar, swapped in per request."""
+
+    def __init__(self, c):
+        self.c, self.jar = c, httpx.Cookies()
+
+    def _call(self, method, *a, **k):
+        saved = self.c.cookies
+        self.c.cookies = self.jar  # the setter copies, keeping each cookie's domain
+        try:
+            return getattr(self.c, method)(*a, **k)
+        finally:
+            self.jar = self.c.cookies
+            self.c.cookies = saved
+
+    def get(self, *a, **k):
+        return self._call("get", *a, **k)
+
+    def post(self, *a, **k):
+        return self._call("post", *a, **k)
+
+    def request(self, *a, **k):
+        return self._call("request", *a, **k)
+
+
+with TestClient(app) as c:
+    other = Browser(c)
+    # Set-password link: works once, then the person signs in with email + password.
+    assert c.get("/api/invite/nope").status_code == 404
+    assert c.get("/api/invite/tok").json() == {"name": "Test Person", "role": "", "email": "", "set_up": False}
+    assert c.get("/api/me").status_code == 401, "not signed in yet"
+    assert c.post("/api/invite/tok/setup", json={"email": "Test@Example.com", "password": "short"}).status_code == 400
+    assert c.post("/api/invite/tok/setup", json={"email": "Test@Example.com", "password": "long enough pw", "role": " Inside sales "}).json()["ok"]
+    assert "password_hash" in tdb.reps.find_one({"_id": "rep_t"}) and "long enough" not in str(tdb.reps.find_one({"_id": "rep_t"}))
+    assert c.get("/api/invite/tok").json()["set_up"]
+    assert c.post("/api/invite/tok/setup", json={"email": "x@example.com", "password": "takeover attempt"}).status_code == 409
+    home = c.get("/api/me").json()
+    assert home["first_visit"] and len(home["sections"]) == 10 and home["categories"][0]["name"] == "Sample category"
+    assert home["totals"]["questions_total"] == 49 and home["resume"] is None
+    assert home["role"] == "Inside sales" and home["name"] == "Test Person", "role saved, blank name keeps the invited name"
+
+    sid = c.post("/api/me/sessions", json={"section": "G1"}).json()["session_id"]
+    assert other.get(f"/api/sessions/{sid}").status_code == 401, "sign-in required"
+    view = c.get(f"/api/sessions/{sid}").json()
+    assert view["messages"][-1]["metadata"]["question_id"] == "G1.1"
+    assert view["next"]["section"] == "G2"
+
+    # G1.1 is short_ok: no detail nudge; model asks a follow-up (one question only).
+    meta, text = chat(c, sid, "m1", "Inside sales.", said(follow_up="What does that role involve day to day? And why?"))
+    assert meta["turn_type"] == "follow_up" and text == "What does that role involve day to day?", text
+    assert not calls[0]["thin"] and calls[0]["left"] == 2 and calls[0]["category"] is None
+    assert calls[0]["system"] == ai.SYSTEM, "the starting prompt (version 1) until another is saved"
+    assert tdb.turns.find_one({"client_msg_id": "m1"})["prompt_version"] == 1
+
+    meta, text = chat(c, sid, "m2", "I take calls and emails from contractors and find them the right gear for each job.", said())
+    assert meta["question_id"] == "G1.2" and meta["progress"] == {"done": 1, "total": 5}
+    assert text == "How long have you been at Tallman, and how long in this industry?", text
+    assert calls[0]["left"] == 1 and calls[0]["main"] == "What is your name and role at Tallman?"
+    assert calls[0]["thread"] == [("What is your name and role at Tallman?", "Inside sales.")]
+
+    meta, _ = chat(c, sid, "m3", "Five years.", said())
+    assert meta["question_id"] == "G1.3"
+
+    # Thin answer: code says it is thin; with no model probe the canned nudge is asked.
+    meta, text = chat(c, sid, "m4", "Contractors mostly.", said())
+    assert meta["turn_type"] == "more_detail" and text == MORE_DETAIL and calls[0]["thin"]
+
+    # Retry of the same message is not saved twice, makes no model call, and gets the identical reply.
+    assert chat(c, sid, "m4", "Contractors mostly.") == (meta, text)
+    assert tdb.turns.count_documents({"client_msg_id": "m4"}) == 1
+
+    # Model failure: answer kept, move to the next main question.
+    meta, _ = chat(c, sid, "m5", "Line contractors and utility crews, plus a few municipal teams every quarter.",
+                   RuntimeError("model down"))
+    assert meta["question_id"] == "G1.4"
+    t5 = tdb.turns.find_one({"client_msg_id": "m5"})
+    assert t5["answer_word_count"] == 12 and t5["answer_status"] == "answered" and t5["intent"] is None
+    assert t5["prompt_version"] is None, "no model reply, no prompt version"
+
+    h = c.get("/api/me").json()
+    assert h["resume"]["session_id"] == sid and h["resume"]["status"]["done"] == 3
+    assert h["resume"]["next_question"] == "Which product areas do you know best?" and not h["resume"]["follow_up"]
+    assert h["totals"]["questions_done"] == 3 and h["last_active_at"]
+
+    meta, text = chat(c, sid, "m6", "Skipped", action="skip")
+    assert meta["question_id"] == "G1.5" and text == "No problem. Walk me through a normal day when you are helping customers."
+    meta, _ = chat(c, sid, "m7", "I don't know", action="dont_know")
+    assert meta["kind"] == "readback" and len(meta["readback"]) == 5
+    assert meta["readback"][2]["answers"][1]["q"] == MORE_DETAIL
+
+    assert c.post(f"/api/sessions/{sid}/confirm", json={"edit": "Also municipal crews."}).json()["ok"]
+    g1 = c.get("/api/me").json()["sections"][0]["status"]
+    assert g1 == {"state": "done", "done": 5, "total": 5, "skipped": 2}, g1
+    t = c.get("/api/me").json()["totals"]
+    assert t["sections_done"] == 1 and t["skipped"] == 2 and t["questions_done"] == 5, t
+    assert tdb.confirmations.find_one({"session_id": sid})["rep_edit"] == "Also municipal crews."
+
+    # Revisit only the skipped ones.
+    rid = c.post("/api/me/sessions", json={"section": "G1", "revisit": True}).json()["session_id"]
+    assert c.get(f"/api/sessions/{rid}").json()["messages"][-1]["metadata"]["question_id"] == "G1.4"
+    r = c.get("/api/me").json()["resume"]
+    assert r["session_id"] == rid and r["revisit"] and r["next_question"] == "Which product areas do you know best?", r
+
+    # Category module fills in the name, and nothing else.
+    cid = c.post("/api/me/sessions", json={"section": "C", "category_id": "cat_001"}).json()["session_id"]
+    first = c.get(f"/api/sessions/{cid}").json()["messages"][-1]
+    assert first["parts"][0]["text"].startswith("Think of a recent customer who needed something from this category.")
+    C1, C2, C3, C4, C5, C6 = C_TEXT[:6]
+
+    def pending():
+        return tdb.sessions.find_one({"_id": cid})["pending"]
+
+    def turn(mid):
+        return tdb.turns.find_one({"client_msg_id": mid})
+
+    rich = "A crew lead called about cutters for a storm job, he needed something that would cut big aluminum cable fast."
+    # Answer -> follow-up: the reflect line is spoken first; the stored question stays the bare follow-up.
+    meta, text = chat(c, cid, "c1", rich, said(say="So storm work, and fast cuts on big cable.",
+                                               follow_up="What size was the cable? And the job?"))
+    assert text == "So storm work, and fast cuts on big cable. What size was the cable?", text
+    assert meta["turn_type"] == "follow_up" and pending()["text"] == "What size was the cable?"
+    assert calls[0]["category"]["subcategories"] == ["Hand cutters", "Ratchet cutters"] and calls[0]["question"] == C1
+
+    # Clarify on a follow-up: an aside, the same follow-up asked again.
+    meta, text = chat(c, cid, "c2", "What do you mean?", said("clarify", "I mean how thick the cable was."))
+    assert text == "I mean how thick the cable was. What size was the cable?" and meta["turn_type"] == "follow_up"
+    assert turn("c2")["turn_type"] == "aside" and turn("c2")["parent_turn_id"] == turn("c1")["_id"]
+
+    meta, text = chat(c, cid, "c3", "About 750 kcmil, on a riser pole after the storm took the old one down.", said(say="Right."))
+    assert text == "Right. " + C2 and meta["question_id"] == "C2" and meta["progress"] == {"done": 1, "total": 10}
+    t = turn("c3")
+    assert t["question_text"] == "What size was the cable?" and t["shown_text"] == "I mean how thick the cable was. What size was the cable?"
+    assert calls[0]["question"] == "What size was the cable?" and calls[0]["main"] == C1 and calls[0]["left"] == 1
+    assert [q for q, _ in calls[0]["thread"]] == [C1, "So storm work, and fast cuts on big cable. What size was the cable?"]
+
+    # "I don't want to answer that": skipped with their words kept, no detail nudge, next question.
+    meta, text = chat(c, cid, "c4", "I don't want to answer that", said("decline"))
+    assert text == "No problem, we'll skip that one. " + C3 and meta["turn_type"] == "main" and meta["question_id"] == "C3"
+    t = turn("c4")
+    assert (t["answer_status"], t["answer_text"], t["answer_word_count"], t["intent"]) == ("skipped", "I don't want to answer that", 0, "decline")
+    assert t["question_text"] == C2 and t["shown_text"] == "Right. " + C2
+
+    # Clarify on a main question: an aside, the same question waits, progress unchanged.
+    meta, text = chat(c, cid, "c5", "What do you mean by the full order?",
+                      said("clarify", "I mean every question you ask, from the first to the last."))
+    assert text == "I mean every question you ask, from the first to the last. " + C3, text
+    assert meta["question_id"] == "C3" and meta["progress"] == {"done": 2, "total": 10}
+    assert pending()["text"] == C3 and turn("c5")["answer_status"] == "aside"
+
+    # Repeat does not count toward the aside limit; ask_us speaks the fixed fact, not the model's line.
+    meta, text = chat(c, cid, "c6", "Can you say that again?", said("repeat"))
+    assert text == "Sure. " + C3 and turn("c6")["intent"] == "repeat"
+    meta, text = chat(c, cid, "c7", "How long is this going to take?", said("ask_us", "About an hour.", fact="how_long"))
+    assert text == ("This part has 10 questions and you're on number 3. A category usually takes 10 to 15 minutes. " + C3), text
+    assert turn("c7")["answer_status"] == "aside" and meta["question_id"] == "C3"
+
+    # A third (non-repeat) aside on a main question: it becomes the skipped main turn and we move on.
+    meta, text = chat(c, cid, "c8", "Nice weather today, huh", said("off_topic", "It sure is."))
+    assert text == "Let's leave that one for now. " + C4 and meta["question_id"] == "C4"
+    t = turn("c8")
+    assert (t["turn_type"], t["answer_status"], t["answer_text"], t["intent"]) == ("main", "skipped", "Nice weather today, huh", "off_topic")
+
+    # Stop: goodbye only, the question stays waiting; a retry gets the goodbye again without a model call.
+    before = pending()
+    meta, text = chat(c, cid, "c9", "Let's stop here for today", said("stop", "Okay, it's all saved. Come back whenever."))
+    assert meta == {"kind": "stop"} and text == BYE, "the goodbye is fixed wording, not the model's"
+    after = tdb.sessions.find_one({"_id": cid})
+    assert {**after["pending"], "asked_at": None} == {**before, "asked_at": None} and after["pending"]["asked_at"] != before["asked_at"]
+    assert after["status"] == "in_progress" and turn("c9")["intent"] == "stop"
+    assert chat(c, cid, "c9", "Let's stop here for today") == ({"kind": "stop"}, BYE), "a resend says exactly the same"
+    assert c.post(f"/api/sessions/{cid}/pause").json()["ok"]
+    msgs = c.get(f"/api/sessions/{cid}").json()["messages"]
+    assert msgs[-1]["parts"][0]["text"] == "Let's leave that one for now. " + C4 and msgs[-1]["metadata"]["kind"] == "question"
+    assert msgs[-2]["metadata"]["action"] == "aside" and msgs[-2]["parts"][0]["text"] == "Let's stop here for today"
+    assert [m["metadata"]["turn_type"] for m in msgs if m["role"] == "assistant"][:-1] == \
+        ["main", "follow_up", "follow_up", "main", "main", "main", "main", "main", "main"]
+    assert msgs[7]["metadata"]["action"] == "skip" and msgs[7]["parts"][0]["text"] == "I don't want to answer that"
+
+    # A long answer the model calls "stop" is still saved as an answer.
+    long = ("First I ask what they are cutting and how big it is, then whether it is live work or not, "
+            "and then how often they will use it, because that decides hand or ratchet.")
+    meta, text = chat(c, cid, "c10", long, said("stop", "Bye for now, it's all saved."))
+    assert text == C5 and meta["question_id"] == "C5"
+    t = turn("c10")
+    assert (t["answer_status"], t["intent"], t["turn_type"]) == ("answered", "answer", "main")
+    assert tdb.sessions.find_one({"_id": cid})["status"] == "in_progress"
+
+    # The reply never landed (server died after saving the words): a resend finishes it, once.
+    p = pending()
+    tdb.turns.insert_one({**turn("c10"), "_id": "turn_lost", "client_msg_id": "c11", "question_id": "C5",
+                          "question_text": C5, "shown_text": C5, "answer_text": long, "intent": None,
+                          "asked_at": p["asked_at"], "answered_at": datetime.now(UTC)})
+    meta, text = chat(c, cid, "c11", long, said(say="So the spec sheet first."))
+    assert text == "So the spec sheet first. " + C6 and tdb.turns.count_documents({"client_msg_id": "c11"}) == 1
+    assert chat(c, cid, "c11", long) == (meta, text), "identical reply on a resend"
+
+    # Finish the sitting with the Skip button: the read-back leaves asides out.
+    for n in range(5):  # C6 to C10
+        meta, _ = chat(c, cid, f"cs{n}", "Skipped", action="skip")
+    assert meta["kind"] == "readback" and len(meta["readback"]) == 10
+    rb = json.dumps(meta["readback"])
+    assert "What do you mean" not in rb and "How long is this" not in rb and "stop here" not in rb
+    assert [a["q"] for a in meta["readback"][0]["answers"]] == [C1, "What size was the cable?"]
+    assert "Aside" not in interview.readback_text(meta["readback"])
+    assert admin._thread_words([
+        {"_id": "a", "rep_id": "r", "turn_type": "main", "parent_turn_id": None, "answer_status": "answered", "answer_word_count": 20},
+        {"_id": "b", "rep_id": "r", "turn_type": "aside", "parent_turn_id": "a", "answer_status": "aside", "answer_word_count": 5},
+    ]) == [{"words": 20, "answered": True, "rep": "r"}]
+
+    # Sign in from a second browser: wrong password, right password, case-insensitive email.
+    assert other.post("/api/login", json={"email": "test@example.com", "password": "nope nope"}).status_code == 401
+    assert other.post("/api/login", json={"email": "nobody@example.com", "password": "nope nope"}).status_code == 401
+    assert other.post("/api/login", json={"email": "TEST@example.com", "password": "long enough pw"}).json()["ok"]
+    assert other.get(f"/api/sessions/{sid}").status_code == 200
+    assert other.post("/api/logout").json()["ok"] and other.get("/api/me").status_code == 401
+
+    # A second person can't open or answer the first person's sitting.
+    tdb.reps.insert_one({"_id": "rep_o", "name": "Other Person", "invite_token": "tok2", "created_at": None})
+    assert other.post("/api/invite/tok2/setup", json={"email": "other@example.com", "password": "other password"}).json()["ok"]
+    assert other.get(f"/api/sessions/{sid}").status_code == 404
+    assert other.post(f"/api/sessions/{sid}/chat", json={"message": {
+        "id": "x1", "text": "hi", "action": "answer", "audio_ids": []}}).status_code == 404
+    assert other.get("/api/me").json()["totals"]["questions_done"] == 0
+    assert other.post("/api/invite/tok2/setup", json={"email": "test@example.com", "password": "x" * 9}).status_code == 409
+    assert other.get("/api/admin/overview").status_code == 401, "interviewee sign-in is not admin"
+
+    # Lockout after 5 wrong passwords, even with the right one.
+    for _ in range(5):
+        other.post("/api/login", json={"email": "other@example.com", "password": "wrong guess"})
+    assert other.post("/api/login", json={"email": "other@example.com", "password": "other password"}).status_code == 429
+
+    # Admin: locked without the cookie, open with it.
+    assert c.get("/api/admin/overview").status_code == 401
+    for method, url in [("get", "/api/admin/question-bank"), ("post", "/api/admin/question-bank"),
+                        ("patch", "/api/admin/question-bank/G1.1"), ("delete", "/api/admin/question-bank/G1.1"),
+                        ("post", "/api/admin/question-bank/G1.1/restore"), ("get", "/api/admin/prompt"),
+                        ("put", "/api/admin/prompt")]:
+        assert c.request(method, url, json={}).status_code == 401, (method, url)
+    assert c.post("/api/admin/login", json={"key": "wrong"}).status_code == 401
+    assert c.post("/api/admin/login", json={"key": "selftest-key"}).status_code == 200
+    o = c.get("/api/admin/overview").json()
+    assert o["totals"]["people"] == 2 and o["rows"][0]["sections_done"] == 1 and o["rows"][0]["password_set_at"]
+    assert "password_hash" not in json.dumps(o) and "login" not in o["rows"][0]
+    csv_text = c.get("/api/admin/export?format=csv&question_id=G1").text
+    assert csv_text.count("\r\n") == 8, csv_text  # header + 7 G1 turns
+    assert "Also municipal" not in csv_text and '"Contractors mostly."' in csv_text
+    md = c.get("/api/admin/export?format=md").text
+    assert "### G1.3" in md and f"**Aside:** {C3}\n\nWhat do you mean by the full order?" in md
+    assert "_(skipped)_ I don't want to answer that" in md and md.count("### C3") == 1
+    assert csv_text.startswith('\ufeff"rep_name","category","question_id","question_version","turn_type","question_text","interviewer_said"')
+    rows = {r["turn_id"]: r for r in c.get("/api/admin/export?format=json&question_id=C").json()}
+    r4 = rows[turn("c4")["_id"]]
+    assert (r4["interviewer_said"], r4["question_text"], r4["intent"]) == ("Right. " + C2, C2, "decline")
+    assert rows[turn("c5")["_id"]]["turn_type"] == "aside" and rows[turn("c5")["_id"]]["intent"] == "clarify"
+    assert r4["prompt_version"] == 1 and rows[turn("cs0")["_id"]]["prompt_version"] is None, "the Skip button asks no model"
+    assert csv_text.split("\r\n")[0].endswith(',"model","prompt_version"')
+    assert len(c.get("/api/admin/compare?question_id=G1.3").json()[0]["turns"]) == 2
+
+    def bank():
+        """The question bank, with `asked` checked against the turns."""
+        b = c.get("/api/admin/question-bank").json()
+        for sec in b["sections"]:
+            for q in sec["questions"] + sec["removed"]:
+                assert q["asked"] == len(tdb.turns.distinct("rep_id", {"question_id": q["id"]})), q
+        return b
+
+    b = bank()
+    assert [(x["id"], len(x["questions"]), len(x["removed"])) for x in b["sections"]] == [
+        ("G1", 5, 0), ("G2", 5, 0), ("G3", 6, 0), ("G4", 6, 0), ("G5", 5, 0), ("G6", 4, 0), ("G7", 5, 0),
+        ("G8", 5, 0), ("G9", 5, 0), ("G10", 3, 0), ("C", 10, 0)]
+    assert b["sections"][-1]["title"] == "Category questions" and b["sections"][0]["part"] == "A"
+    assert b["sections"][-1]["questions"][0] == {"id": "C1", "text": C1, "version": 2, "optional": False,
+                                                 "short_ok": False, "category_ids": [], "asked": 1}
+    assert b["sections"][0]["questions"][2]["asked"] == 1 and b["sections"][1]["questions"][0]["asked"] == 0
+    assert b["categories"] == [{"id": "cat_001", "name": "Sample category", "skip": []}]
+
+    # Invites: add a person with an email, preview, draft, then real send through a fake SMTP server.
+    for k in ("SMTP_HOST", "SMTP_FROM", "SMTP_USER", "SMTP_PASSWORD"):
+        os.environ.pop(k, None)
+    assert c.post("/api/admin/reps", json={"name": "Chris Doe", "email": "not an email"}).status_code == 400
+    rid = c.post("/api/admin/reps", json={"name": "Chris Doe", "email": "chris@example.com"}).json()["id"]
+    pv = c.get(f"/api/admin/reps/{rid}/invite?base_url=https://discovery.example.com/").json()
+    tok = tdb.reps.find_one({"_id": rid})["invite_token"]
+    assert pv["to"] == "chris@example.com" and not pv["can_send"]
+    assert pv["body"].startswith("Hi Chris,") and f"https://discovery.example.com/i/{tok}" in pv["body"]
+    body = {"email": "chris@example.com", "base_url": "https://discovery.example.com", "method": "email"}
+    assert c.post(f"/api/admin/reps/{rid}/invite", json=body).status_code == 400, "no SMTP configured"
+    assert c.post(f"/api/admin/reps/{rid}/invite", json={**body, "method": "draft"}).status_code == 200
+    assert tdb.reps.find_one({"_id": rid})["invite_method"] == "draft"
+
+    sent = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("smtp.test", 587)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def starttls(self):
+            pass
+        def login(self, u, p):
+            assert (u, p) == ("bot@example.com", "pw")
+        def send_message(self, m):
+            sent.append(m)
+
+    import app.invites as inv
+    inv.smtplib.SMTP = FakeSMTP
+    os.environ.update(SMTP_HOST="smtp.test", SMTP_FROM="bot@example.com", SMTP_USER="bot@example.com", SMTP_PASSWORD="pw")
+    assert c.get("/api/admin/overview").json()["can_send_email"]
+    assert c.post(f"/api/admin/reps/{rid}/invite", json={**body, "email": "chris.d@example.com"}).json()["ok"]
+    m = sent[0]
+    assert m["To"] == "chris.d@example.com" and "Tallman Discovery <bot@example.com>" == m["From"]
+    assert f"https://discovery.example.com/i/{tok}" in m.get_content()
+    r = tdb.reps.find_one({"_id": rid})
+    assert r["email"] == "chris.d@example.com" and r["invite_method"] == "email" and r["invited_at"]
+    row = next(x for x in c.get("/api/admin/overview").json()["rows"] if x["id"] == rid)
+    assert row["invite_method"] == "email" and row["email"] == "chris.d@example.com"
+    assert "https://discovery.example.com\nwith your email" in m.get_content()
+
+    # Admin reset: old link dead, signed out everywhere, new link sets a new password.
+    assert c.get("/api/me").status_code == 200
+    assert c.post("/api/admin/reps/rep_t/reset").json()["ok"]
+    assert c.get("/api/me").status_code == 401, "reset signs them out"
+    assert c.get("/api/invite/tok").status_code == 404, "old link no longer works"
+    new_tok = tdb.reps.find_one({"_id": "rep_t"})["invite_token"]
+    assert not c.get(f"/api/invite/{new_tok}").json()["set_up"]
+    assert c.post(f"/api/invite/{new_tok}/setup", json={"email": "test@example.com", "password": "brand new pw"}).json()["ok"]
+    assert c.get("/api/me").json()["totals"]["questions_done"] == 5, "answers kept across reset"
+
+    def overview_row(rep_id):
+        return next((x for x in c.get("/api/admin/overview").json()["rows"] if x["id"] == rep_id), None)
+
+    # Admin edits a person; someone without a password may have their email cleared.
+    assert c.patch("/api/admin/reps/nope", json={"name": "X", "role": "", "email": ""}).status_code == 404
+    assert c.patch(f"/api/admin/reps/{rid}", json={"name": "  ", "role": "", "email": ""}).status_code == 400
+    assert c.patch(f"/api/admin/reps/{rid}", json={"name": "Chris", "role": "", "email": "not an email"}).status_code == 400
+    assert c.patch(f"/api/admin/reps/{rid}", json={"name": " Chris Dee ", "role": "Field sales", "email": "chris.dee@example.com"}).json()["ok"]
+    row = overview_row(rid)
+    assert (row["name"], row["role"], row["email"]) == ("Chris Dee", "Field sales", "chris.dee@example.com"), row
+    assert c.patch(f"/api/admin/reps/{rid}", json={"name": "Chris Dee", "role": "", "email": ""}).json()["ok"]
+    assert (overview_row(rid)["role"], overview_row(rid)["email"]) == (None, None)
+
+    # Someone who has set a password signs in with their email: changing it changes their sign-in.
+    third = Browser(c)
+    me = {"name": "Test Person", "role": "Inside sales"}
+    assert c.patch("/api/admin/reps/rep_t", json={**me, "email": ""}).status_code == 400
+    assert c.patch("/api/admin/reps/rep_t", json={**me, "email": "OTHER@example.com"}).status_code == 409
+    assert c.patch("/api/admin/reps/rep_t", json={**me, "email": "Test.New@Example.com"}).json()["ok"]
+    assert third.post("/api/login", json={"email": "test@example.com", "password": "brand new pw"}).status_code == 401
+    assert third.post("/api/login", json={"email": "test.new@example.com", "password": "brand new pw"}).json()["ok"]
+    assert overview_row("rep_t")["email"] == "Test.New@Example.com"
+
+    # Categories: rename keeps the id, so answers stay linked.
+    assert c.post("/api/admin/categories", json={"names": ["Second", "Third"]}).json()["added"] == 2
+    assert c.patch("/api/admin/categories/nope", json={"name": "X"}).status_code == 404
+    assert c.patch("/api/admin/categories/cat_001", json={"name": "  "}).status_code == 400
+    assert c.patch("/api/admin/categories/cat_001", json={"name": "SECOND"}).status_code == 409
+    assert c.patch("/api/admin/categories/cat_001", json={"name": "Cutters"}).json()["ok"]
+    assert c.patch("/api/admin/categories/cat_001", json={"name": "Cutters"}).json()["ok"], "its own name is not a clash"
+    cats = c.get("/api/admin/overview").json()["categories"]
+    assert [(x["id"], x["name"]) for x in cats] == [("cat_001", "Cutters"), ("cat_002", "Second"), ("cat_003", "Third")]
+    r10 = next(r for r in c.get("/api/admin/export?format=json").json() if r["turn_id"] == turn("c10")["_id"])
+    assert (r10["category_id"], r10["category"]) == ("cat_001", "Cutters")
+
+    # Seed answers, sittings, confirmations and recordings in cat_002 for both people, and one more of each elsewhere.
+    from gridfs import GridFSBucket
+    fs = GridFSBucket(tdb, bucket_name="audio")
+    base = {k: v for k, v in turn("c10").items() if k not in ("_id", "client_msg_id")}
+    for rep, cat in [("rep_t", "cat_002"), ("rep_o", "cat_002"), ("rep_o", "cat_001")]:
+        sess = f"sess_{rep}_{cat}"
+        tdb.sessions.insert_one({"_id": sess, "rep_id": rep, "part": "B", "category_id": cat, "section": "C",
+                                 "status": "done", "revisit": False, "pending": None, "started_at": datetime.now(UTC)})
+        tdb.turns.insert_one({**base, "_id": f"turn_{sess}", "client_msg_id": f"m_{sess}", "rep_id": rep,
+                              "session_id": sess, "category_id": cat})
+        tdb.confirmations.insert_one({"_id": f"conf_{sess}", "session_id": sess, "rep_id": rep, "section": "C",
+                                      "category_id": cat, "rep_edit": None, "confirmed_at": datetime.now(UTC)})
+        fs.upload_from_stream("a.webm", b"x", metadata={"rep_id": rep, "session_id": sess})
+    fs.upload_from_stream("b.webm", b"x", metadata={"rep_id": "rep_t", "session_id": cid})
+    cats = c.get("/api/admin/overview").json()["categories"]
+    assert cats[0]["answers"] == 5 and cats[1]["answers"] == 2 and cats[2]["answers"] == 0, cats
+    for x in cats:
+        assert x["answers"] == tdb.turns.count_documents({"category_id": x["id"], "answer_status": "answered"})
+
+    # Remove a category: everything in it goes, for every person; other categories and the sections stay.
+    kept = tdb.turns.count_documents({"category_id": {"$ne": "cat_002"}})
+    assert tdb.turns.count_documents({"category_id": None}) and tdb.turns.count_documents({"category_id": "cat_001"})
+    assert c.delete("/api/admin/categories/cat_002").json() == {"ok": True, "deleted": {"answers": 2, "recordings": 2}}
+    for coll in ("turns", "sessions", "confirmations"):
+        assert tdb[coll].count_documents({"category_id": "cat_002"}) == 0, coll
+    assert tdb["audio.files"].count_documents({"metadata.session_id": {"$in": ["sess_rep_t_cat_002", "sess_rep_o_cat_002"]}}) == 0
+    assert tdb["audio.files"].count_documents({}) == 2 and tdb["audio.chunks"].count_documents({}) == 2
+    assert tdb.turns.count_documents({}) == kept
+    assert c.delete("/api/admin/categories/cat_002").status_code == 404
+
+    # A new category after a middle one was removed gets a fresh id.
+    assert c.post("/api/admin/categories", json={"names": ["Fourth"]}).json()["added"] == 1
+    ids = [x["id"] for x in c.get("/api/admin/overview").json()["categories"]]
+    assert ids == ["cat_001", "cat_003", "cat_004"], ids
+
+    # Remove a person: their answers, sittings, recordings and sign-ins go; nobody else's do.
+    mine = tdb.turns.count_documents({"rep_id": "rep_t"})
+    theirs = tdb.turns.count_documents({"rep_id": {"$ne": "rep_t"}})
+    assert mine and theirs and tdb.auth_sessions.count_documents({"rep_id": "rep_t"}) == 2
+    assert c.get("/api/me").status_code == 200 and third.get("/api/me").status_code == 200
+    assert c.delete("/api/admin/reps/rep_t").json() == {"ok": True, "deleted": {"answers": mine, "recordings": 1}}
+    for coll in ("turns", "sessions", "confirmations", "auth_sessions"):
+        assert tdb[coll].count_documents({"rep_id": "rep_t"}) == 0, coll
+    assert tdb["audio.files"].count_documents({"metadata.rep_id": "rep_t"}) == 0
+    assert tdb["audio.files"].count_documents({"metadata.rep_id": "rep_o"}) == 1
+    assert c.get("/api/me").status_code == 401 and third.get("/api/me").status_code == 401, "signed out"
+    assert tdb.turns.count_documents({}) == theirs
+    assert overview_row("rep_t") is None and c.get("/api/admin/overview").json()["totals"]["people"] == 2
+    assert c.delete("/api/admin/reps/rep_t").status_code == 404
+
+    # ── Question bank and prompt (admin) ─────────────────────
+    # Left: rep_o (signed in as `other`, nothing in Part A yet), categories cat_001, cat_003, cat_004.
+    QB = "/api/admin/question-bank"
+
+    def status_of(who, key):
+        h = who.get("/api/me").json()
+        return next(x["status"] for x in h["sections"] + h["categories"] if x.get("id") == key)
+
+    def bank_q(qid):
+        return next((q, sec["id"], kind) for sec in bank()["sections"] for kind in ("questions", "removed")
+                    for q in sec[kind] if q["id"] == qid)
+
+    def start(who, section, category_id=None):
+        sid = who.post("/api/me/sessions", json={"section": section, "category_id": category_id}).json()["session_id"]
+        return sid, who.get(f"/api/sessions/{sid}").json()["messages"][-1]
+
+    # Prompt: version 1 is the starting text.
+    PR = "/api/admin/prompt"
+    pr = c.get(PR).json()
+    assert (pr["text"], pr["default"], pr["custom"], pr["updated_at"], pr["version"]) == (ai.SYSTEM, ai.SYSTEM, False, None, 1)
+    assert pr["model"] == settings.default("model.interviewer") and pr["turn_example"].startswith("Product category: Cutters\n")
+    assert "Question on the table: What size was the cable?" in pr["turn_example"]
+    assert pr["turn_example"].endswith("follow_ups_left: 1\nthin: true")
+
+    # A general question added while someone is part-way through that section is asked in order.
+    g2, first = start(other, "G2")
+    assert first["metadata"]["question_id"] == "G2.1" and status_of(other, "G2")["total"] == 5
+    assert c.post(QB, json={"section": "G2", "text": "  How often do customers come back?  "}).json() == {"ok": True, "id": "G2.6"}
+    assert status_of(other, "G2")["total"] == 6
+    for n in range(1, 6):
+        meta, text = chat(other, g2, f"g2_{n}", "Skipped", action="skip")
+    assert meta["question_id"] == "G2.6" and text == "No problem. How often do customers come back?"
+    assert meta["progress"] == {"done": 5, "total": 6}
+
+    # A saved prompt is a new version, and what the model gets next; the turn records which.
+    assert c.put(PR, json={"text": "  You are a test interviewer.  "}).json() == {"ok": True, "custom": True, "version": 2}
+    pr = c.get(PR).json()
+    assert pr["custom"] and pr["text"] == "You are a test interviewer." and pr["updated_at"] and pr["version"] == 2
+    meta, _ = chat(other, g2, "g2_6", "Most come back within a month or so, and the big line crews are back every single week of the year.", said())
+    assert calls[0]["system"] == "You are a test interviewer." and meta["kind"] == "readback" and len(meta["readback"]) == 6
+    assert tdb.turns.find_one({"client_msg_id": "g2_6"})["prompt_version"] == 2
+    assert c.put(PR, json={"text": "You are a test interviewer.\n"}).json() == {"ok": True, "custom": True, "version": 2}
+    assert tdb.prompts.count_documents({}) == 2, "the same text again writes nothing"
+    assert c.put(PR, json={"text": "   "}).json() == {"ok": True, "custom": False, "version": 3}, "empty means the starting text"
+    assert c.put(PR, json={"text": "Another one."}).json() == {"ok": True, "custom": True, "version": 4}
+    assert c.put(PR, json={"text": ai.SYSTEM + "\n"}).json() == {"ok": True, "custom": False, "version": 5}
+    pr = c.get(PR).json()
+    assert (pr["text"], pr["custom"], pr["updated_at"], pr["version"]) == (ai.SYSTEM, False, None, 5)
+    olds = list(tdb.prompts.find().sort("version", 1))
+    assert [(x["_id"], x["active"]) for x in olds] == [(f"interviewer@v{v}", v == 5) for v in range(1, 6)]
+    assert [x["text"] for x in olds] == [ai.SYSTEM, "You are a test interviewer.", ai.SYSTEM, "Another one.", ai.SYSTEM]
+    assert not tdb.settings.count_documents({}), "the prompt is not a setting"
+    assert c.put(PR, json={"text": "x" * 20_001}).status_code == 422
+
+    # A finished section plus a new question: in progress again, and opening it asks just the new one.
+    assert other.post(f"/api/sessions/{g2}/confirm", json={"edit": ""}).json()["ok"]
+    assert status_of(other, "G2") == {"state": "done", "done": 6, "total": 6, "skipped": 5}
+    assert c.post(QB, json={"section": "G2", "text": "Who else do customers call?", "short_ok": True}).json()["id"] == "G2.7"
+    assert status_of(other, "G2") == {"state": "in_progress", "done": 6, "total": 7, "skipped": 5}
+    g2b, first = start(other, "G2")
+    assert g2b != g2 and first["metadata"]["question_id"] == "G2.7" and first["metadata"]["progress"] == {"done": 6, "total": 7}
+    meta, _ = chat(other, g2b, "g2b_7", "Skipped", action="skip")
+    assert meta["kind"] == "readback" and len(meta["readback"]) == 7
+    assert other.post(f"/api/sessions/{g2b}/confirm", json={"edit": ""}).json()["ok"]
+    assert status_of(other, "G2")["state"] == "done"
+
+    # A question for one category comes after the shared ones, and only there.
+    assert c.post(QB, json={"section": "C", "text": "What is special about this one?", "category_id": "cat_003"}).json()["id"] == "C11"
+    assert (status_of(other, "cat_003")["total"], status_of(other, "cat_004")["total"]) == (11, 10)
+    assert c.post(QB, json={"section": "C", "text": "Anything else about this category?", "optional": True}).json()["id"] == "C12"
+    assert (status_of(other, "cat_003")["total"], status_of(other, "cat_004")["total"]) == (12, 11)
+    assert [q["id"] for q in bank()["sections"][-1]["questions"]][-3:] == ["C10", "C12", "C11"]
+    c3, first = start(other, "C", "cat_003")
+    asked = [first["metadata"]["question_id"]]
+    for n in range(12):
+        meta, _ = chat(other, c3, f"c3_{n}", "Skipped", action="skip")
+        asked.append(meta.get("question_id"))
+    assert asked == [f"C{i}" for i in range(1, 11)] + ["C12", "C11", None] and meta["kind"] == "readback"
+
+    # Wording edit with answers: a new version; the old answer keeps its wording and version.
+    new26 = "How often do repeat customers come back?"
+    assert c.patch(f"{QB}/G2.6", json={"text": new26, "optional": False, "short_ok": False, "category_id": None}).json() == {"ok": True, "version": 2}
+    old = tdb.turns.find_one({"client_msg_id": "g2_6"})
+    assert (old["question_text"], old["question_version"]) == ("How often do customers come back?", 1)
+    assert not tdb.questions.find_one({"_id": "G2.6@v1"})["active"] and tdb.questions.find_one({"_id": "G2.6@v2"})["active"]
+    # Flags only: no new version.
+    assert c.patch(f"{QB}/G2.6", json={"text": new26 + " ", "optional": True, "short_ok": False, "category_id": None}).json()["version"] == 2
+    q, _, kind = bank_q("G2.6")
+    assert (q["text"], q["version"], q["optional"], q["asked"], kind) == (new26, 2, True, 1, "questions")
+    assert tdb.questions.count_documents({"question_id": "G2.6"}) == 2
+    # Wording edit with no answers: fixed in place.
+    assert c.post(QB, json={"section": "G3", "text": "Waht do you ask frist?"}).json()["id"] == "G3.7"
+    assert c.patch(f"{QB}/G3.7", json={"text": "What do you ask first?", "optional": False, "short_ok": False, "category_id": None}).json()["version"] == 1
+    assert bank_q("G3.7")[0]["text"] == "What do you ask first?" and tdb.questions.count_documents({"question_id": "G3.7"}) == 1
+
+    # Remove: never asked means gone; answered means kept but no longer asked. Restore brings it back.
+    assert c.delete(f"{QB}/G3.7").json() == {"ok": True, "deleted": True}
+    assert not tdb.questions.count_documents({"question_id": "G3.7"}) and "G3.7" not in json.dumps(bank())
+    tdb.reps.insert_one({"_id": "rep_n", "name": "New Person", "invite_token": "tok3", "created_at": None})
+    fresh = Browser(c)
+    assert fresh.post("/api/invite/tok3/setup", json={"email": "new@example.com", "password": "new person pw"}).json()["ok"]
+    g2n, first = start(fresh, "G2")
+    meta, _ = chat(fresh, g2n, "n1", "Skipped", action="skip")
+    assert meta["question_id"] == "G2.2"
+    assert c.delete(f"{QB}/G2.3").json() == {"ok": True, "deleted": False}
+    q, sec, kind = bank_q("G2.3")
+    assert (sec, kind, q["asked"]) == ("G2", "removed", 1) and not tdb.questions.count_documents({"question_id": "G2.3", "active": True})
+    for x in other.get("/api/me").json()["sections"]:
+        assert x["status"]["done"] <= x["status"]["total"], x
+    assert status_of(other, "G2") == {"state": "done", "done": 6, "total": 6, "skipped": 5}
+    assert [r["rep_name"] for r in c.get("/api/admin/export?format=json&question_id=G2.3").json()] == ["Other Person"]
+    meta, _ = chat(fresh, g2n, "n2", "Skipped", action="skip")
+    assert meta["question_id"] == "G2.4", "a removed question is not asked"
+    chat(fresh, g2n, "n4", "Skipped", action="skip")
+    meta, text = chat(fresh, g2n, "n5", "Skipped", action="skip")
+    assert meta["question_id"] == "G2.6" and text == "No problem. " + new26, "the next person gets the new wording"
+    meta, _ = chat(fresh, g2n, "n6", "Every month or so for most of them, and the bigger crews come back nearly every week of the year.", said())
+    assert calls[0]["system"] == ai.SYSTEM and meta["question_id"] == "G2.7", "back to the starting text"
+    t = tdb.turns.find_one({"client_msg_id": "n6"})
+    assert t["prompt_version"] == 5
+    assert (t["question_text"], t["question_version"]) == (new26, 2)
+    assert c.post(f"{QB}/G2.3/restore").json() == {"ok": True}
+    q, _, kind = bank_q("G2.3")
+    assert kind == "questions" and q["version"] == 1 and not bank()["sections"][1]["removed"]
+    meta, _ = chat(fresh, g2n, "n7", "Skipped", action="skip")
+    assert meta["question_id"] == "G2.3", "a restored question is asked again"
+
+    # Validation.
+    bad = [({"section": "G1", "text": "   "}, "The question can’t be empty"), ({"section": "G99", "text": "x"}, "Unknown section"),
+           ({"section": "G1", "text": "x", "category_id": "cat_001"}, "Only category questions can belong to chosen categories"),
+           ({"section": "C", "text": "x", "category_id": "cat_999"}, "Unknown category")]
+    for body, msg in bad:
+        r = c.post(QB, json=body)
+        assert (r.status_code, r.json()["detail"]) == (400, msg), (body, r.text)
+    edit = {"text": "x", "optional": False, "short_ok": False, "category_id": None}
+    assert c.patch(f"{QB}/G1.1", json={**edit, "text": " "}).json()["detail"] == "The question can’t be empty"
+    assert c.patch(f"{QB}/G1.1", json={**edit, "category_id": "cat_001"}).status_code == 400
+    assert c.patch(f"{QB}/C1", json={**edit, "category_id": "cat_999"}).json()["detail"] == "Unknown category"
+    assert c.post(QB, json={"section": "G1", "text": "x" * 601}).status_code == 422
+    for r in (c.patch(f"{QB}/G9.99", json=edit), c.delete(f"{QB}/G9.99"), c.post(f"{QB}/G9.99/restore")):
+        assert (r.status_code, r.json()["detail"]) == (404, "Not found")
+    assert c.patch(f"{QB}/G2.3", json=edit).json()["ok"]  # restored, so editable again
+    c.delete(f"{QB}/G2.3")
+    assert c.patch(f"{QB}/G2.3", json=edit).status_code == 404, "a removed question is restored before editing"
+
+    # Seeding happens once: a restart does not undo admin edits.
+    before = bank()
+    c.portal.call(D._setup)
+    assert bank() == before and tdb.questions.count_documents({"question_id": "G2.6"}) == 2
+
+    # Removing a category deletes its own questions.
+    assert tdb.questions.count_documents({"category_ids": "cat_003"}) == 1
+    assert c.delete("/api/admin/categories/cat_003").json()["ok"]
+    assert not tdb.questions.count_documents({"question_id": "C11"}) and "C11" not in json.dumps(bank())
+
+    # ── Settings (admin) ─────────────────────────────────────
+    ST = "/api/admin/settings"
+    noadm = Browser(c)
+    for method, url in [("get", ST), ("put", ST), ("post", "/api/admin/sections"), ("patch", "/api/admin/sections/G1"),
+                        ("delete", "/api/admin/sections/G1"), ("post", "/api/admin/sections/G1/move"),
+                        ("post", f"{QB}/G1.1/move")]:
+        assert noadm.request(method, url, json={}).status_code == 401, (method, url)
+
+    def put(values):
+        return c.put(ST, json={"values": values})
+
+    def field(key):
+        return next(f for g in c.get(ST).json()["groups"] for f in g["fields"] if f["key"] == key)
+
+    groups = c.get(ST).json()["groups"]
+    assert [g["id"] for g in groups] == ["say", "facts", "voice", "limits", "models", "invite", "guard"]
+    assert groups[0]["title"] == "What the interviewer says" and groups[0]["note"].startswith("Fixed sentences.")
+    keys = [f["key"] for g in groups for f in g["fields"]]
+    assert keys[:3] == ["say.greeting_category", "say.greeting_general", "say.more_detail"] and keys[-1] == "guard.praise"
+    assert len(keys) == len(settings.FIELDS) == 43
+    for g in groups:
+        for f in g["fields"]:
+            assert f["value"] == f["default"] and not f["custom"] and f["type"] in ("text", "long", "lines", "number"), f
+            assert ("min" in f) == (f["type"] == "number") and f["label"]
+            assert f.get("placeholders", True), "placeholders only where there are any"
+    assert field("say.more_detail")["value"] == MORE_DETAIL and field("say.bye")["value"] == BYE
+    assert {k: field("limit.follow_ups")[k] for k in ("value", "min", "max", "type")} == {"value": 2, "min": 0, "max": 5, "type": "number"}
+    assert field("fact.how_long")["placeholders"] == ["{total}", "{n}"] and "placeholders" not in field("fact.why")
+    assert field("voice.sorry_unclear")["value"].count("\n") == 1 and "good point" in field("guard.praise")["value"].splitlines()
+    assert field("invite.body")["type"] == "long" and "{setup_link}" in field("invite.body")["value"]
+
+    # Validation: one plain sentence naming the field, and nothing saved.
+    for values, msg in [
+        ({"x": 1}, "Unknown setting: x"),
+        ({"say.repeat": "  "}, "“Repeat” can’t be empty"),
+        ({"say.repeat": "Sure thing.", "limit.follow_ups": 9}, "“Follow-ups per question” must be between 0 and 5"),
+        ({"limit.follow_ups": 1.5}, "“Follow-ups per question” must be a whole number"),
+        ({"limit.follow_ups": True}, "“Follow-ups per question” must be a whole number"),
+        ({"invite.body": "Hi {first_name}"}, "“Invite email body” must keep {setup_link}"),
+        ({"voice.sorry_unclear": " \n \n"}, "“Didn’t understand” needs at least one line"),
+        ({"say.repeat": "x" * 2001}, "“Repeat” is too long (at most 2000 characters)"),
+        ({"invite.body": "{setup_link}" + "x" * 6000}, "“Invite email body” is too long (at most 6000 characters)"),
+    ]:
+        r = put(values)
+        assert (r.status_code, r.json()["detail"]) == (400, msg), (values, r.text)
+    assert not tdb.settings.count_documents({}), "all or nothing"
+
+    # Greeting and voice lines for the sitting follow the settings.
+    g4 = fresh.post("/api/me/sessions", json={"section": "G4"}).json()["session_id"]
+    view = fresh.get(f"/api/sessions/{g4}").json()
+    assert view["greeting"] == "Hi New. This part is about finding the product." and view["title"] == "Finding the product"
+    assert view["voice"] == {
+        "sorry_unclear": ["Sorry, I couldn’t quite understand that. Could you please say it again?",
+                          "Sorry, I didn’t catch that. Could you repeat it?"],
+        "sorry_connection": "Sorry, I lost the connection for a moment and missed that. Could you say it again?",
+        "sorry_server": "Sorry, something went wrong on my side. Give me a second.",
+        "give_up": "I’m having trouble connecting right now. Tap try again when you’re ready, or type your answer instead.",
+        "nudge": "Take your time. Whenever you’re ready, just start talking.", "nudge_seconds": 30,
+        "end_of_part": "That’s every question in this part. Have a look at what you told me, and confirm it’s right."}
+    cview = fresh.get(f"/api/sessions/{fresh.post('/api/me/sessions', json={'section': 'C', 'category_id': 'cat_001'}).json()['session_id']}").json()
+    assert cview["greeting"] == "Hi New. Let’s talk about Cutters."
+    assert put({"say.greeting_general": " Welcome {first_name}, {title}! {x} ", "voice.nudge_seconds": "45",
+                "voice.sorry_unclear": "One\n\n  Two  \nThree"}).json() == {"ok": True}
+    view = fresh.get(f"/api/sessions/{g4}").json()
+    assert view["greeting"] == "Welcome New, finding the product! {x}", "plain replace: a stray brace stays as typed"
+    assert view["voice"]["nudge_seconds"] == 45 and view["voice"]["sorry_unclear"] == ["One", "Two", "Three"]
+    assert field("voice.sorry_unclear")["value"] == "One\nTwo\nThree" and field("voice.sorry_unclear")["custom"]
+    tdb.reps.insert_one({"_id": "rep_x", "name": "", "invite_token": "tok4", "created_at": None})
+    nameless = Browser(c)
+    assert nameless.post("/api/invite/tok4/setup", json={"email": "x@example.com", "password": "nameless pw"}).json()["ok"]
+    sx = nameless.post("/api/me/sessions", json={"section": "G4"}).json()["session_id"]
+    assert nameless.get(f"/api/sessions/{sx}").json()["greeting"] is None
+
+    # Edited sentences, a limit, a fact, the never-say list and the model all apply on the next turn.
+    G4 = G_TEXT["G4"]
+    assert put({"say.skip_button": "Okay, moving on.", "limit.thin_words": 0, "model.interviewer": "test/model-x",
+                "guard.praise": "\n splendid \n\n", "fact.how_long": "Question {n} of {total} {oops}.",
+                "say.bye": "Bye for now.", "say.readback": "Here you go."}).json()["ok"]
+    meta, text = chat(fresh, g4, "s1", "Skipped", action="skip")
+    assert text == "Okay, moving on. " + G4[1]
+    meta, text = chat(fresh, g4, "s2", "Shelf first.", said(say="Splendid, shelf first."))
+    assert text == G4[2] and meta["turn_type"] == "main", "a never-say word drops the line; 0 words turns the nudge off"
+    assert not calls[0]["thin"] and calls[0]["model"] == "test/model-x" and calls[0]["never_say"] == ["splendid"]
+    meta, text = chat(fresh, g4, "s3", "How long is this?", said("ask_us", "Ages.", fact="how_long"))
+    assert text == "Question 3 of 6 {oops}. " + G4[2]
+    meta, text = chat(fresh, g4, "s4", "The catalogue.", said(say="Great, the catalogue.", follow_up="Which one?"))
+    assert text == "Great, the catalogue. Which one?", "words no longer on the list may be said"
+    assert tdb.sessions.find_one({"_id": g4})["pending"]["model"] == "test/model-x"
+    chat(fresh, g4, "s5", "The printed one.", said())
+    assert tdb.turns.find_one({"client_msg_id": "s5"})["model"] == "test/model-x", "the model used is recorded"
+    assert chat(fresh, g4, "s6", "Let's stop", said("stop", "See ya.")) == ({"kind": "stop"}, "Bye for now.")
+    assert chat(fresh, g4, "s6", "Let's stop") == ({"kind": "stop"}, "Bye for now."), "a resend says the saved goodbye"
+    for n in range(3):
+        meta, text = chat(fresh, g4, f"s7{n}", "Skipped", action="skip")
+    assert meta["kind"] == "readback" and text == "Here you go."
+    assert c.get("/api/admin/prompt").json()["model"] == "test/model-x"
+
+    # The invite email follows the saved subject, body and signature.
+    assert put({"invite.subject": "Come talk to us", "invite.body": "Hello {first_name}: {setup_link} {signature}",
+                "invite.signature": "Team X"}).json()["ok"]
+    tok = tdb.reps.find_one({"_id": rid})["invite_token"]
+    pv = c.get(f"/api/admin/reps/{rid}/invite?base_url=https://d.example.com").json()
+    assert (pv["subject"], pv["body"]) == ("Come talk to us", f"Hello Chris: https://d.example.com/i/{tok} Team X")
+
+    # Saving a starting value removes the override.
+    starting = {k: settings.default(k) for k in tdb.settings.distinct("_id")}
+    assert len(starting) == 13 and put(starting).json()["ok"]
+    assert not tdb.settings.count_documents({}) and not field("say.bye")["custom"]
+    assert put({"invite.body": settings.default("invite.body").strip() + "\n\n"}).json()["ok"] and not tdb.settings.count_documents({})
+    assert c.get(f"/api/admin/reps/{rid}/invite?base_url=https://d.example.com").json()["subject"] == "Your Tallman discovery interview"
+
+    # ── Sections (admin) ─────────────────────────────────────
+    SE = "/api/admin/sections"
+
+    def home_ids(who=other):
+        return [x["id"] for x in who.get("/api/me").json()["sections"]]
+
+    def next_of(section, who=other):
+        sid = who.post("/api/me/sessions", json={"section": section}).json()["session_id"]
+        return (who.get(f"/api/sessions/{sid}").json()["next"] or {}).get("section")
+
+    G_IDS = [f"G{i}" for i in range(1, 11)]
+    assert home_ids() == G_IDS and next_of("G9") == "G10" and next_of("G10") is None
+    assert c.post(SE, json={"title": "  "}).json()["detail"] == "The title can’t be empty"
+    assert c.post(SE, json={"title": "x" * 81}).status_code == 422
+    assert c.post(SE, json={"title": " Extra part "}).json() == {"ok": True, "id": "G11"}
+    assert [x["id"] for x in bank()["sections"]] == G_IDS + ["G11", "C"] and bank()["sections"][-2]["title"] == "Extra part"
+    assert home_ids() == G_IDS and next_of("G10") is None, "an empty section is hidden from the interviewee"
+    assert fresh.post("/api/me/sessions", json={"section": "G12"}).status_code == 404
+    assert c.post(QB, json={"section": "G11", "text": "Anything we missed?"}).json()["id"] == "G11.1"
+    assert home_ids() == G_IDS + ["G11"] and next_of("G10") == "G11"
+    assert c.patch(f"{SE}/G11", json={"title": "Extra"}).json() == {"ok": True}
+    assert c.patch(f"{SE}/G11", json={"title": " "}).status_code == 400 and c.patch(f"{SE}/G99", json={"title": "x"}).status_code == 404
+    assert other.get("/api/me").json()["sections"][-1]["title"] == "Extra"
+    assert c.post(f"{SE}/G11/move", json={"dir": "up"}).json() == {"ok": True, "moved": True}
+    assert home_ids() == G_IDS[:9] + ["G11", "G10"] and next_of("G9") == "G11"
+    assert [x["id"] for x in bank()["sections"]][-3:] == ["G11", "G10", "C"]
+    assert c.post(f"{SE}/G1/move", json={"dir": "up"}).json()["moved"] is False
+    assert c.post(f"{SE}/G10/move", json={"dir": "down"}).json()["moved"] is False
+    assert c.post(f"{SE}/G99/move", json={"dir": "down"}).status_code == 404
+    assert c.post(f"{SE}/G1/move", json={"dir": "sideways"}).status_code == 422
+    r = c.delete(f"{SE}/G11")
+    assert (r.status_code, r.json()["detail"]) == (400, "Remove its questions first")
+    assert c.delete(f"{QB}/G11.1").json()["deleted"]
+    assert home_ids() == G_IDS and next_of("G9") == "G10", "an emptied section is skipped in the next chain"
+    assert c.delete(f"{SE}/G11").json() == {"ok": True} and c.delete(f"{SE}/G11").status_code == 404
+    assert [x["id"] for x in bank()["sections"]] == G_IDS + ["C"]
+
+    # ── Question order (admin) ───────────────────────────────
+    def order_of(section):
+        return [q["id"] for q in next(x for x in bank()["sections"] if x["id"] == section)["questions"]]
+
+    assert c.post(f"{QB}/G5.2/move", json={"dir": "up"}).json() == {"ok": True, "moved": True}
+    assert order_of("G5") == ["G5.2", "G5.1", "G5.3", "G5.4", "G5.5"]
+    assert c.post(f"{QB}/G5.2/move", json={"dir": "up"}).json()["moved"] is False
+    assert c.post(f"{QB}/G5.5/move", json={"dir": "down"}).json()["moved"] is False
+    assert start(other, "G5")[1]["metadata"]["question_id"] == "G5.2", "asked in the new order"
+    assert c.post(f"{QB}/G9.99/move", json={"dir": "up"}).status_code == 404
+    assert c.post(f"{QB}/G2.3/move", json={"dir": "up"}).status_code == 404, "a removed question has no place to move"
+    # Every version moves: G2.6 has two.
+    assert c.post(f"{QB}/G2.6/move", json={"dir": "up"}).json()["moved"]
+    assert len(tdb.questions.distinct("order", {"question_id": "G2.6"})) == 1 and order_of("G2")[3:5] == ["G2.6", "G2.5"]
+    # Never across scopes: a category's own question stays after the shared ones.
+    assert c.post(QB, json={"section": "C", "text": "Only for cutters?", "category_id": "cat_001"}).json()["id"] == "C13"
+    assert c.post(f"{QB}/C13/move", json={"dir": "up"}).json()["moved"] is False
+    assert c.post(f"{QB}/C12/move", json={"dir": "down"}).json()["moved"] is False
+    assert c.post(f"{QB}/C1/move", json={"dir": "down"}).json()["moved"]
+    assert order_of("C") == ["C2", "C1"] + [f"C{i}" for i in range(3, 11)] + ["C12", "C13"]
+
+    # Per category: a shared question can be switched off for one category only.
+    SK = "/api/admin/categories/cat_001/skip"
+    assert c.put(f"{SK}/C3", json={"skip": True}).json()["ok"]
+    assert c.put(f"{SK}/C3", json={"skip": True}).json()["ok"], "switching off twice is harmless"
+    assert next(x for x in bank()["categories"] if x["id"] == "cat_001")["skip"] == ["C3"]
+    qids = lambda cat: [q["question_id"] for q in c.portal.call(interview.section_questions, "C", cat)]
+    assert "C3" not in qids("cat_001") and "C13" in qids("cat_001")
+    assert "C3" in qids("cat_003") and "C13" not in qids("cat_003"), "other categories still ask it"
+    assert c.put(f"{SK}/C13", json={"skip": True}).status_code == 400, "a category's own question is removed, not skipped"
+    assert c.put(f"{SK}/G1.1", json={"skip": True}).status_code == 400
+    assert c.put(f"{SK}/C99", json={"skip": True}).status_code == 404
+    assert c.put("/api/admin/categories/nope/skip/C3", json={"skip": True}).status_code == 404
+    assert c.put(f"{SK}/C3", json={"skip": False}).json()["ok"]
+    assert "C3" in qids("cat_001") and next(x for x in bank()["categories"] if x["id"] == "cat_001")["skip"] == []
+
+    # One question for several categories at once.
+    assert c.post("/api/admin/categories", json={"names": ["Fifth"]}).json()["added"] == 1
+    C5ID = next(x["id"] for x in bank()["categories"] if x["name"] == "Fifth")
+    qb_q = lambda qid: next(q for q in next(x for x in bank()["sections"] if x["id"] == "C")["questions"] if q["id"] == qid)
+    r = c.post(QB, json={"section": "C", "text": "For cutters and the fourth?", "category_ids": ["cat_004", "cat_001", "cat_001", ""]})
+    assert r.json()["id"] == "C14" and sorted(qb_q("C14")["category_ids"]) == ["cat_001", "cat_004"], "repeats and blanks dropped"
+    assert "C14" in qids("cat_001") and "C14" in qids("cat_004") and "C14" not in qids(C5ID)
+    assert qids("cat_001")[-2:] == ["C13", "C14"], "after the shared ones, in order"
+    assert c.post(QB, json={"section": "C", "text": "x", "category_ids": ["cat_001", "cat_999"]}).status_code == 400
+    assert c.post(QB, json={"section": "G1", "text": "x", "category_ids": ["cat_001"]}).status_code == 400
+    # Edit: change the set; leaving the categories out keeps them.
+    e14 = {"text": "For cutters and the fourth?", "optional": False, "short_ok": False}
+    assert c.patch(f"{QB}/C14", json={**e14, "category_ids": [C5ID, "cat_004"]}).json()["ok"]
+    assert "C14" not in qids("cat_001") and "C14" in qids(C5ID)
+    assert c.patch(f"{QB}/C14", json={**e14, "optional": True}).json()["ok"]
+    assert sorted(qb_q("C14")["category_ids"]) == sorted([C5ID, "cat_004"]) and qb_q("C14")["optional"]
+    # A multi-category question can't be skipped, only taken out of categories.
+    assert c.put(f"{SK}/C14", json={"skip": True}).status_code == 400
+    # Moving with a category moves among what that category asks.
+    assert c.patch(f"{QB}/C13", json={**e14, "text": "Only for cutters?", "category_ids": ["cat_001", C5ID]}).json()["ok"]
+    assert qids(C5ID)[-2:] == ["C13", "C14"]
+    assert c.post(f"{QB}/C14/move", json={"dir": "up", "category_id": C5ID}).json()["moved"]
+    assert qids(C5ID)[-2:] == ["C14", "C13"] and qids("cat_001")[-1] == "C13"
+    assert c.post(f"{QB}/C14/move", json={"dir": "up", "category_id": C5ID}).json()["moved"] is False
+    # Home progress counts the same questions the interviewer asks (skips and chosen categories included).
+    assert c.put(f"{SK}/C3", json={"skip": True}).json()["ok"]
+    home = {x["id"]: x["status"]["total"] for x in other.get("/api/me").json()["categories"]}
+    assert home["cat_001"] == len(qids("cat_001")) and home[C5ID] == len(qids(C5ID)), home
+    assert c.put(f"{SK}/C3", json={"skip": False}).json()["ok"]
+    # Removing a category takes it out of shared questions; a question only it had goes.
+    assert c.delete("/api/admin/categories/cat_004").json()["ok"]
+    assert sorted(qb_q("C14")["category_ids"]) == [C5ID]
+
+    # A restart undoes nothing.
+    assert put({"say.repeat": "Sure thing."}).json()["ok"]
+    assert c.put(PR, json={"text": "Restart test."}).json()["version"] == 6
+    before = (bank(), c.get(ST).json(), c.get(PR).json(), list(tdb.sections.find()), list(tdb.prompts.find()))
+    c.portal.call(D._setup)
+    assert (bank(), c.get(ST).json(), c.get(PR).json(), list(tdb.sections.find()), list(tdb.prompts.find())) == before
+    assert c.get(PR).json()["text"] == "Restart test."
+
+sync.drop_database("tallman_discovery_selftest")
+print("all checks passed")
