@@ -279,7 +279,14 @@ export type CategorySummaries = {
     /** null = not written yet; stale = they answered more after it was written. */
     summary: { text: string; written_at: string; stale: boolean } | null
   }[]
+  /** What the category's products are and do; the story is written from it and the answers. */
+  research: string
+  /** One story for the category; stale = new answers or research since it was written. */
+  story: { text: string; written_at: string; stale: boolean } | null
 }
+
+/** POST /admin/ask: the same question answered from the summaries and from the stories (null = none written). */
+export type AskAnswer = { summaries: string | null; stories: string | null }
 
 export type SettingField = {
   key: string

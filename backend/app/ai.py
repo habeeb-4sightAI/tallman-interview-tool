@@ -173,15 +173,145 @@ Rules:
 - Short: a line or a few short sentences per question."""
 
 # Answers a question from the summaries: the test of whether they are useful.
-ASK = """You answer questions about Tallman's product categories using only the interview summaries given. Tallman distributes utility line tools and equipment. Each summary is one team member's account of one category.
+ASK = """You answer questions about Tallman's product categories using only the knowledge given: every category's name and product types, and notes on some categories (team members' interview summaries, or a category story written from interviews and research). Tallman distributes utility line tools and equipment.
 
-- Answer only from the summaries. If they don't cover the question, say so plainly; never guess or add knowledge of your own.
-- When the question is what a customer said or asked for, say which category or categories it points to and why, quoting the matching words from the summaries.
-- Say whose summary each point comes from. When team members differ, say so.
+- Start with one line: "Category: " followed by the category it points to, exactly as written in the knowledge, or "none". Then the answer.
+- Answer only from the knowledge given. If it doesn't cover the question, say so plainly; never guess or add knowledge of your own.
+- When the question is what a customer said or asked for, say which category or categories it points to and why, quoting the matching words. If it fits no category, say so.
+- Say which notes each point comes from (whose summary, or the category story). When they differ, say so.
 - Short and plain. No markdown."""
 
+# One story per category from everyone's answers plus research notes, in five sections, with worked examples.
+STORY = """You turn what Tallman team members said about one product category, plus research notes on its products, into a category story. Tallman distributes utility line tools and equipment. A product assistant will read the stories of all categories to decide which category a customer's words point to, so the story must be rich in the words customers really use and clear about where the category ends. People also read it on screen, so each section is easy to scan.
+
+Write these five sections, in this order. Put each section's name and a colon on a line of its own, then its content:
+1. What it does: connected sentences on the job these products do, where, on what equipment and who does it. Name the product types inside that explanation, not as a bare list.
+2. What customers call it: one line per name, as "- name | who says it, when, or what they mean by it". Every name, nickname and spelling customers use; names that mean the same thing can share a line. Never drop a term to save space.
+3. Key and heavy-duty terms: one line per term, as "- term | what it signals and which product it leads to". The words that point to one product, size, rating or heavy-duty line (model numbers, ratings, sizes).
+4. How requests sound: three to five lines, as "- "the request, the way a customer would say it" | what it points to here". Include requests that never name the product (a job, a problem, a symptom).
+5. When it's not this category: one line per lookalike, as "- lookalike words or job | the category it belongs to | why it is different".
+Finish with one line "Keywords:" listing every term a customer might use for this category, separated by commas. Only terms that point to this category: a term under "When it's not this category" never goes in it.
+
+Rules:
+- Elaborate, don't compress. Keep the context around each term (who says it, for what job, why) on its line instead of shrinking it away.
+- Take how people talk from the interview answers, and what the products are from the research notes.
+- If the interview answers describe a different kind of work than the products in the research notes, follow the research notes for what the category is, and put the interview's terms that belong elsewhere under "When it's not this category", saying they came from the interview.
+- Use only the inputs. Never add products, ratings, names or terms that are not in them, and never claim customers say a word the inputs don't give. When the interview gives no usable names for these products, list the product names under "What customers call it" and say on each that it is the product name.
+- The examples below only show the pattern. Never copy a term, product or phrase from them into a story unless this category's inputs have it.
+- Leave out the names of customers and people, and prices. Keep brand and product names.
+- Plain text, no markdown other than the "- " lines.
+
+Example 1
+Input:
+Category: Fiberglass Tools & Accessories
+Product types: Fiberglass shotgun sticks, Insulated cable cutters, Link sticks, Telescoping & measuring sticks, Universal & disconnect sticks, Fiberglass shovels & probes
+
+Interview answers (sample):
+Interviewer: How do customers usually refer to this category?
+Team member: Most just say hot stick. Or they ask for a shotgun, meaning the shotgun stick.
+Interviewer: What other ways do customers refer to it, besides its listed name?
+Team member: Grab-all, extendo stick, telescoping stick, the hot stick with the hook. Older guys say live line tool. A lot of people say Hastings stick because of the brand.
+Interviewer: How do different kinds of users refer to it?
+Team member: Linemen and crew leads say shotgun or hot stick and give the length in feet. Substation techs say switch stick or disconnect stick. Engineers ask for a measuring stick to check clearance and wire height.
+
+Research notes:
+Products: external and internal rod shotgun sticks; external rod grip-all sticks; link sticks, spiral link sticks, crossarm link stick; standard duty 1-1/16" tip and heavy duty 1-1/4" tip telescoping hot sticks; measuring sticks; triangular "no-twist" sticks; single spline and double spline universal sticks; universal storm stick; switch sticks and disconnect sticks (1-1/4" and 1-1/2" diameter); insulated ratchet, lever and hydraulic cable cutters; fiberglass D handle and straight handle shovels; soil probes.
+Hot sticks are insulated fiberglass poles that let lineworkers handle energized lines from a distance. Shotgun and grip-all sticks grab and place hardware with a sliding action. Universal sticks take interchangeable attachments on a spline head. Switch and disconnect sticks open and close switches and cutouts. Measuring sticks check clearance and conductor height.
+Other categories hold: fiberglass ladders and insulated platforms (Platform & Ladders); fiberglass extension arms (Conductor Support); insulated screwdrivers and wrenches (Hand Tools); rubber gloves, sleeves and blankets (Rubber); non-insulated cable cutters (Cutters); strap hoists with hot stick handles (Hoist).
+
+Output:
+What it does:
+Fiberglass tools are the insulated poles lineworkers use to handle energized lines from a safe distance. With a shotgun stick or grip-all stick they grab and place hardware with a sliding action; link sticks, including spiral and crossarm link sticks, extend reach and hold conductors; telescoping hot sticks collapse for the truck and extend on the job; universal sticks take interchangeable attachments on a single or double spline head; switch sticks and disconnect sticks open and close switches and cutouts. Engineers use measuring sticks to check clearance and conductor height. The category also holds insulated ratchet, lever and hydraulic cable cutters, and fiberglass shovels and soil probes.
+
+What customers call it:
+- hot stick | what most customers say for any of these
+- shotgun | linemen and crew leads, meaning the shotgun stick, usually with the length in feet
+- grab-all | the grip-all stick
+- extendo stick, telescoping stick | the telescoping hot stick
+- the hot stick with the hook | another everyday name for a hot stick
+- live line tool | older linemen, for the whole kind
+- Hastings stick | the brand used for the whole kind
+- switch stick, disconnect stick | substation techs
+- measuring stick | engineers checking clearance and wire height
+
+Key and heavy-duty terms:
+- length in feet, the head | decide which stick
+- internal rod, external rod | the two shotgun stick styles
+- 1-1/16" tip | the standard duty telescoping hot stick
+- 1-1/4" tip | the heavy duty telescoping hot stick
+- single spline, double spline | universal sticks
+- storm stick | the universal storm stick
+- 1-1/4", 1-1/2" diameter | switch and disconnect sticks
+- no-twist | the triangular stick
+
+How requests sound:
+- "Need an 8 foot shotgun for the crew" | a shotgun stick
+- "What do we use to open a cutout?" | a switch or disconnect stick
+- "The engineer has to check wire height before the job" | a measuring stick
+- "Something to cut cable on a live line" | insulated cable cutters
+- "A stick we can screw different heads onto" | a universal stick
+
+When it's not this category:
+- fiberglass ladders, insulated platforms | Platform & Ladders | climbed or stood on, not held
+- fiberglass extension arms | Conductor Support | hold conductors on the pole
+- insulated screwdrivers and wrenches | Hand Tools | hand tools, not sticks
+- rubber gloves, sleeves, blankets | Rubber | worn or draped on, not held at a distance
+- cable cutters without insulated handles | Cutters | not insulated
+- strap hoists with hot stick handles | Hoist | for lifting
+
+Keywords: hot stick, hot sticks, shotgun, shotgun stick, grip-all, grab-all, extendo stick, telescoping stick, telescoping hot stick, live line tool, Hastings stick, link stick, spiral link stick, crossarm link stick, measuring stick, switch stick, disconnect stick, universal stick, spline, storm stick, no-twist, internal rod, external rod, insulated cable cutters, fiberglass shovel, soil probe
+
+Example 2
+Input:
+Category: Rubber
+Product types: Line hose & cover-up, Rubber glove accessories, Rubber gloves, Rubber insulating blankets, Rubber sleeves
+
+Interview answers (sample):
+Interviewer: Explain this category to me in your own words.
+Team member: Rubber goods: rubber gloves from class 0 to class 4, sleeves, blankets, line hose and covers that insulate the lineman from energized parts.
+Interviewer: What other ways do customers refer to it, besides its listed name?
+Team member: Lineman gloves, class 2s, hot gloves, insulating gloves.
+Interviewer: How do different kinds of users refer to it?
+Team member: Linemen say class 2s or give the voltage. Safety managers ask about dielectric testing and certification dates. Contractors ask for a glove kit with protectors and a bag.
+
+Research notes:
+Products: line hose, extended lip line hose, cutout covers; leather protectors for rubber gloves, glove inflator, glove dust, silicone spray; daily glove inspection tool; solid style, slotted style and low voltage blankets, PVC blanket roll class 1; sleeve harness, sleeve straps, screw in style sleeve buttons.
+Rubber insulating gloves are rated by class for the voltage worked on. Gloves and sleeves are dielectric tested on a schedule. Leather protectors are worn over rubber gloves.
+Other categories hold: rigid conductor, insulator and pole covers and line guards rated by kV (Cover Up); leather work gloves, FR gloves and primary leather protectors (PPE); hot sticks (Fiberglass Tools & Accessories).
+
+Output:
+What it does:
+Rubber goods insulate the lineworker from energized parts. Rubber gloves, rated by class for the voltage being worked, are worn with leather protectors over them; rubber sleeves cover the arms and are held with a sleeve harness, straps or screw in style buttons. Line hose and extended lip line hose slide over conductors, cutout covers go over cutouts, and solid style, slotted style and low voltage blankets, or a PVC blanket roll, are draped over equipment. Glove care is part of it: the glove inflator and daily glove inspection tool check gloves before use, and glove dust and silicone spray are the care supplies.
+
+What customers call it:
+- rubber goods, gloves | what customers say for the whole category
+- lineman gloves, hot gloves, insulating gloves | rubber gloves
+- class 2s | linemen, meaning class 2 gloves
+- glove kit | contractors, meaning gloves with protectors and a bag
+
+Key and heavy-duty terms:
+- class 0 to class 4, the voltage | decide which glove or sleeve; linemen often give the voltage instead of the class
+- dielectric testing, certification dates | the testing schedule safety managers track
+- extended lip | the line hose style
+- slotted, solid | the blanket styles
+- class 1 PVC | the blanket roll
+
+How requests sound:
+- "Need class 2s in a 10" | rubber gloves
+- "When are our gloves due for testing?" | glove testing and certification
+- "Something to cover the conductor while we work" | line hose
+- "A glove kit for the contractor" | gloves with leather protectors and a bag
+
+When it's not this category:
+- rigid conductor and insulator covers, pole covers, line guards rated by kV | Cover Up | rigid covers, even though line hose also covers conductors
+- leather work gloves, FR gloves | PPE | not insulating rubber
+- primary leather protectors | PPE | listed there; leather protectors for rubber gloves are here
+- hot sticks | Fiberglass Tools & Accessories | keep the worker at a distance instead of insulating them
+
+Keywords: rubber goods, rubber gloves, gloves, lineman gloves, hot gloves, insulating gloves, class 0, class 1, class 2, class 2s, class 3, class 4, voltage, dielectric testing, certification dates, sleeves, sleeve harness, blankets, slotted blanket, solid blanket, PVC blanket, line hose, extended lip, cutout cover, leather protectors, glove kit, glove inflator, glove dust"""
+
 # Prompt master names and their starting texts.
-PROMPTS = {"interviewer": SYSTEM, "summary": SUMMARY, "ask": ASK}
+PROMPTS = {"interviewer": SYSTEM, "summary": SUMMARY, "story": STORY, "ask": ASK}
 
 
 async def write(system: str, user: str, *, model: str, max_tokens: int = 6000) -> str:

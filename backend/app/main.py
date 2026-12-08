@@ -617,7 +617,7 @@ class PromptIn(BaseModel):
     text: str = Field(max_length=20_000)
 
 
-PromptName = Literal["interviewer", "summary", "ask"]
+PromptName = Literal["interviewer", "summary", "story", "ask"]
 
 
 @app.get("/api/admin/prompt", dependencies=adm)
@@ -657,14 +657,34 @@ class AskIn(BaseModel):
 
 @app.post("/api/admin/ask", dependencies=adm)
 async def admin_ask(body: AskIn):
+    """The question answered from the summaries and from the category stories, side by side."""
     try:
-        answer = await admin.ask_summaries(body.question.strip(), body.category_id or None)
+        out = await admin.ask(body.question.strip(), body.category_id or None)
     except Exception as e:  # noqa: BLE001
         log.warning("ask failed: %s", e)
         raise HTTPException(502, "The AI didn’t answer. Try again.") from None
-    if answer is None:
-        raise HTTPException(400, "No summaries written yet")
-    return {"answer": answer}
+    if out is None:
+        raise HTTPException(400, "No summaries or stories written yet")
+    return out
+
+
+class ResearchIn(BaseModel):
+    text: str = Field(max_length=20_000)
+
+
+@app.put("/api/admin/categories/{category_id}/research", dependencies=adm)
+async def admin_save_research(category_id: str, body: ResearchIn):
+    """What the category's products are and do, from catalogs and product sheets: the story is written from it."""
+    if not await admin.save_research(category_id, body.text):
+        raise HTTPException(404, "Not found")
+    return {"ok": True}
+
+
+@app.post("/api/admin/stories/{category_id}", dependencies=adm)
+async def admin_write_story(category_id: str):
+    if err := await admin.write_story(category_id):
+        raise HTTPException(*err)
+    return {"ok": True}
 
 
 @app.get("/api/admin/compare", dependencies=adm)

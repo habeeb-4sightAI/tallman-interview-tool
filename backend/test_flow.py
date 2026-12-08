@@ -959,12 +959,15 @@ with TestClient(app) as c:
     assert tdb.summaries.find_one({"rep_id": "rep_o", "category_id": hs})["text"] == kept, "a failure keeps the old one"
     assert c.get("/api/admin/summaries/cat_nope").status_code == 404 and c.post("/api/admin/summaries/cat_nope", json={}).status_code == 404
 
-    # Asking: every summary of the category (or of all) goes to the model with whose it is.
+    # Asking: answered from the summaries (with whose they are) and from the stories, each with the whole catalog.
     r = c.post("/api/admin/ask", json={"question": "  What do linemen call it?  ", "category_id": hs}).json()
-    assert r == {"answer": f"summary {len(writes)}"} and writes[-1]["system"] == ai.ASK
-    assert "Category: Hot sticks\nTeam member: Sam Summary\n\nsummary" in writes[-1]["user"]
+    assert r == {"summaries": f"summary {len(writes)}", "stories": None}, "no story written yet"
+    assert writes[-1]["system"] == ai.ASK
+    assert "Category: Hot sticks\nProduct types: (none listed)\nSummary by Other Person:\nsummary" in writes[-1]["user"]
+    assert "\nSummary by Sam Summary:\nsummary" in writes[-1]["user"]
+    assert "Category: Cutters\nProduct types: Hand cutters, Ratchet cutters" in writes[-1]["user"], "every category's name and types"
     assert writes[-1]["user"].endswith("\n\n---\n\nQuestion: What do linemen call it?")
-    assert c.post("/api/admin/ask", json={"question": "Which category?"}).json()["answer"]
+    assert c.post("/api/admin/ask", json={"question": "Which category?"}).json()["summaries"]
     assert c.post("/api/admin/ask", json={"question": "x", "category_id": "cat_001"}).status_code == 400, "none written there"
     assert c.post("/api/admin/ask", json={"question": "BOOM"}).status_code == 502
     for method, url in [("get", SM), ("post", SM), ("post", "/api/admin/ask")]:
@@ -977,8 +980,44 @@ with TestClient(app) as c:
     assert c.post(SM, json={"redo": True}).json() == {"written": 1, "failed": 1} and writes[-1]["system"] == "Summarize briefly."
     assert tdb.summaries.find_one({"rep_id": "rep_s"})["prompt_version"] == 2
     assert c.get(f"{PR}?name=nope").status_code == 422
-    # Removing a person takes their summaries.
+
+    # The category story: everyone's answers (numbered, never named) plus the category's research notes.
+    STY, RS = f"/api/admin/stories/{hs}", f"/api/admin/categories/{hs}/research"
+    assert (c.get(SM).json()["story"], c.get(SM).json()["research"]) == (None, "")
+    assert c.put(RS, json={"text": "  Hot sticks are insulated poles.  "}).json()["ok"]
+    assert tdb.categories.find_one({"_id": hs})["research"] == "Hot sticks are insulated poles."
+    assert c.put("/api/admin/categories/cat_nope/research", json={"text": "x"}).status_code == 404
+    assert c.post(STY).status_code == 502 and not tdb.stories.count_documents({}), "a failure saves nothing"
+    tdb.turns.delete_one({"answer_text": "BOOM"})
+    assert c.post(STY).json()["ok"]
+    w = writes[-1]
+    assert w["system"] == ai.STORY and w["model"] == settings.default("model.summary")
+    assert w["user"].startswith("Category: Hot sticks\nProduct types: (none listed)\n\nInterview answers:\nTeam member 1:\n"
+                                "Interviewer: What do customers call it?\nTeam member: Hot sticks, or shotguns."), w["user"]
+    assert "Team member 2:\nInterviewer: What do customers call it?\nTeam member: Linemen say hot stick." in w["user"]
+    assert "Sam" not in w["user"] and "Other Person" not in w["user"] and "What do you mean?" not in w["user"]
+    assert w["user"].endswith("Research notes:\nHot sticks are insulated poles.")
+    st = c.get(SM).json()["story"]
+    assert st["text"] == f"summary {len(writes)}" and not st["stale"] and tdb.stories.find_one()["prompt_version"] == 1
+    assert c.put(RS, json={"text": "Changed."}).json()["ok"] and c.get(SM).json()["story"]["stale"], "new research"
+    assert c.post(STY).json()["ok"] and not c.get(SM).json()["story"]["stale"]
+    said_in("rep_s", 7, "Some say grab-all.")
+    assert c.get(SM).json()["story"]["stale"], "someone answered more"
+    assert c.post(STY).json()["ok"]
+    r = c.post("/api/admin/ask", json={"question": "Which category is a grab-all?"}).json()
+    assert r["summaries"] and r["stories"] and {w["system"] for w in writes[-2:]} == {ai.ASK}
+    assert any("Hot sticks are insulated" not in w["user"] and "Category story:\nsummary" in w["user"] for w in writes[-2:])
+    assert any("Summary by Sam Summary:" in w["user"] and "Category story:" not in w["user"] for w in writes[-2:])
+    assert c.post("/api/admin/categories", json={"names": ["Nothing yet"]}).json()["added"] == 1
+    empty = next(x["id"] for x in c.get("/api/admin/overview").json()["categories"] if x["name"] == "Nothing yet")
+    assert c.post(f"/api/admin/stories/{empty}").status_code == 400 and c.post("/api/admin/stories/cat_nope").status_code == 404
+    sp = c.get(f"{PR}?name=story").json()
+    assert (sp["text"], sp["version"], sp["model"]) == (ai.STORY, 1, settings.default("model.summary"))
+    for method, url in [("post", STY), ("put", RS)]:
+        assert noadm.request(method, url, json={"text": "x"}).status_code == 401, (method, url)
+    # Removing a person takes their summaries, and the story that holds their words.
     assert c.delete("/api/admin/reps/rep_s").json()["ok"] and not tdb.summaries.count_documents({"rep_id": "rep_s"})
+    assert not tdb.stories.count_documents({})
 
     # A restart undoes nothing.
     assert put({"say.repeat": "Sure thing."}).json()["ok"]

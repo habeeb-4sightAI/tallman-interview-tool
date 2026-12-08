@@ -255,6 +255,8 @@ async def _purge(q: dict, audio_q: dict) -> dict:
     await D.db.sessions.delete_many(q)
     await D.db.confirmations.delete_many(q)
     await D.db.summaries.delete_many(q)
+    # A story holds everyone's words in its category: it goes when any of them, or the category, goes.
+    await D.db.stories.delete_many({"rep_ids": q["rep_id"]} if "rep_id" in q else q)
     return {"answers": answers, "recordings": len(files)}
 
 
@@ -642,7 +644,17 @@ async def summaries(category_id: str) -> dict | None:
         if (s := sums.get(rid)) else None,
     } for rid, x in last.items()]
     people.sort(key=lambda p: p["name"].lower())
-    return {"id": category_id, "name": cat["name"], "people": people}
+    st = await D.db.stories.find_one({"_id": category_id})
+    latest = max((x["at"] for x in last.values()), default=None)
+    story = None
+    if st:
+        # Out of date once anyone answers more, someone's answers are removed, or the research notes change.
+        through = st["answered_through"]
+        stale = ((latest is not None and (through is None or latest > through)) or set(st["rep_ids"]) - set(last)
+                 or st["research"] != (cat.get("research") or ""))
+        story = {"text": st["text"], "written_at": st["written_at"], "stale": bool(stale)}
+    return {"id": category_id, "name": cat["name"], "people": people,
+            "research": cat.get("research") or "", "story": story}
 
 
 async def write_summaries(category_id: str, redo: bool) -> dict | None:
@@ -673,21 +685,73 @@ async def write_summaries(category_id: str, redo: bool) -> dict | None:
     return {"written": sum(done), "failed": len(done) - sum(done)}
 
 
-async def ask_summaries(question: str, category_id: str | None) -> str | None:
-    """The model's answer from the written summaries (one category, or all). None when there are none."""
+async def save_research(category_id: str, text: str) -> bool:
+    """The category's research notes (what its products are and do), master data the story is written from."""
+    res = await D.db.categories.update_one({"_id": category_id}, {"$set": {"research": text.strip()}})
+    return bool(res.matched_count)
+
+
+async def write_story(category_id: str) -> tuple[int, str] | None:
+    """One story for the category from everyone's answers plus its research notes. None when written,
+    else (HTTP status, message)."""
+    cat = await D.db.categories.find_one({"_id": category_id})
+    if not cat:
+        return 404, "Not found"
+    turns = await D.db.turns.find({"category_id": category_id, "answer_status": {"$ne": "aside"}},
+                                  {"rep_id": 1, "question_text": 1, "answer_text": 1, "answer_status": 1, "answered_at": 1}
+                                  ).sort("answered_at", 1).to_list()
+    research = cat.get("research") or ""
+    if not turns and not research:
+        return 400, "Nobody has answered here and there are no research notes yet"
+    reps = list(dict.fromkeys(t["rep_id"] for t in turns))
+    # People are numbered, not named: the story never carries names.
+    answers = "\n\n".join(f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r])}"
+                           for i, r in enumerate(reps, 1))
+    user = (f"Category: {cat['name']}\nProduct types: {', '.join(cat.get('subcategories') or []) or '(none listed)'}\n\n"
+            f"Interview answers:\n{answers or '(none yet)'}\n\nResearch notes:\n{research or '(none)'}")
+    system, version = await interview_prompt("story")
+    model = (await settings.load())["model.summary"]
+    try:
+        text = await ai.write(system, user, model=model)
+    except Exception as e:  # noqa: BLE001
+        log.warning("story for %s failed: %s", category_id, e)
+        return 502, "The AI didn’t write the story. Try again."
+    await D.db.stories.replace_one({"_id": category_id}, {
+        "category_id": category_id, "text": text, "rep_ids": reps, "research": research,
+        "answered_through": turns[-1]["answered_at"] if turns else None,
+        "model": model, "prompt_version": version, "written_at": D.now(),
+    }, upsert=True)
+    return None
+
+
+async def ask(question: str, category_id: str | None) -> dict | None:
+    """The same question answered twice, from the people's summaries and from the category stories, each
+    alongside every category's name and product types. A side with no notes in scope is None; None when neither has any."""
     q = {"category_id": category_id} if category_id else {}
     sums = await D.db.summaries.find(q).sort([("category_id", 1), ("rep_id", 1)]).to_list()
-    if not sums:
+    stories = await D.db.stories.find(q).to_list()
+    if not sums and not stories:
         return None
     names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
-    cats = {c["_id"]: c["name"] for c in await D.db.categories.find({}, {"name": 1}).to_list()}
-    # ponytail: every summary goes in one message; pick the relevant ones first once there are hundreds.
-    body = "\n\n---\n\n".join(
-        f"Category: {cats.get(s['category_id'], s['category_id'])}\nTeam member: {names.get(s['rep_id'], 'Removed person')}\n\n{s['text']}"
-        for s in sums)
+    cats = await D.db.categories.find({}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
     system, _ = await interview_prompt("ask")
-    return await ai.write(system, f"Summaries:\n\n{body}\n\n---\n\nQuestion: {question}",
-                          model=(await settings.load())["model.summary"])
+    model = (await settings.load())["model.summary"]
+
+    def knowledge(notes: dict[str, list[str]]) -> str:
+        # ponytail: every note goes in one message; pick the relevant ones first once there are hundreds.
+        return "\n\n---\n\n".join("\n".join(
+            [f"Category: {c['name']}", f"Product types: {', '.join(c.get('subcategories') or []) or '(none listed)'}"]
+            + notes.get(c["_id"], [])) for c in cats)
+
+    async def answer(notes: dict[str, list[str]]) -> str:
+        return await ai.write(system, f"Knowledge:\n\n{knowledge(notes)}\n\n---\n\nQuestion: {question}", model=model)
+
+    by_sum: dict[str, list[str]] = {}
+    for x in sums:
+        by_sum.setdefault(x["category_id"], []).append(f"Summary by {names.get(x['rep_id'], 'Removed person')}:\n{x['text']}")
+    by_story = {x["_id"]: [f"Category story:\n{x['text']}"] for x in stories}
+    a, b = await asyncio.gather(answer(by_sum) if sums else asyncio.sleep(0), answer(by_story) if stories else asyncio.sleep(0))
+    return {"summaries": a, "stories": b}
 
 
 # ── Export ───────────────────────────────────────────────────

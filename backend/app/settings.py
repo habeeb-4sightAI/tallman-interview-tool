@@ -111,7 +111,7 @@ GROUPS = [
          {"key": "model.interviewer", "label": "Interviewer", "type": "text", "env": "DECISION_MODEL",
           "hint": "Reads each answer and words the reply. Needs JSON schema output.", "default": "anthropic/claude-haiku-5.5"},
          {"key": "model.summary", "label": "Summaries", "type": "text",
-          "hint": "Writes each person’s summary of a category, and answers questions from the summaries.",
+          "hint": "Writes each person’s summary and each category’s story, and answers questions from them.",
           "default": "anthropic/claude-sonnet-5.5"},
          {"key": "model.speech_to_text", "label": "Speech to text", "type": "text", "env": "STT_MODEL",
           "hint": "Turns recordings into text.", "default": "openai/gpt-4o-transcribe"},

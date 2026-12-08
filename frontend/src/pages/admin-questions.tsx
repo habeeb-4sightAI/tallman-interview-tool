@@ -1412,10 +1412,17 @@ const PROMPTS = {
     about:
       "How the AI writes one person’s summary of a category from everything they said there.",
   },
+  story: {
+    tab: "Story",
+    title: "Story prompt",
+    about:
+      "How the AI writes one category’s story from everyone’s answers and the research notes: the five sections, a rule for each, and worked examples.",
+  },
   ask: {
     tab: "Answering",
     title: "Answering prompt",
-    about: "How the AI answers a question from the summaries, under Summaries.",
+    about:
+      "How the AI answers a question from the summaries or the stories, under Summaries.",
   },
 } as const
 type PromptName = keyof typeof PROMPTS
@@ -1423,7 +1430,8 @@ type PromptName = keyof typeof PROMPTS
 export function AdminPrompt() {
   const [params, setParams] = useSearchParams()
   const p = params.get("p")
-  const name: PromptName = p === "summary" || p === "ask" ? p : "interviewer"
+  const name: PromptName =
+    p === "summary" || p === "story" || p === "ask" ? p : "interviewer"
   const [info, reload] = useLoad<PromptInfo>(`/admin/prompt?name=${name}`)
   const [text, setText] = useState("")
   const [saved, setSaved] = useState<string | null>(null)
