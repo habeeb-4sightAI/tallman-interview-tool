@@ -166,6 +166,9 @@ export function AdminShell() {
             <NavLink to="/admin/questions" className={nav}>
               Questions
             </NavLink>
+            <NavLink to="/admin/summaries" className={nav}>
+              Summaries
+            </NavLink>
             <NavLink to="/admin/prompt" className={nav}>
               Prompt
             </NavLink>

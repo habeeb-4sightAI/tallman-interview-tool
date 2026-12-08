@@ -617,14 +617,54 @@ class PromptIn(BaseModel):
     text: str = Field(max_length=20_000)
 
 
+PromptName = Literal["interviewer", "summary", "ask"]
+
+
 @app.get("/api/admin/prompt", dependencies=adm)
-async def admin_prompt():
-    return await admin.prompt()
+async def admin_prompt(name: PromptName = "interviewer"):
+    return await admin.prompt(name)
 
 
 @app.put("/api/admin/prompt", dependencies=adm)
-async def admin_save_prompt(body: PromptIn):
-    return {"ok": True, **await admin.save_prompt(body.text)}
+async def admin_save_prompt(body: PromptIn, name: PromptName = "interviewer"):
+    return {"ok": True, **await admin.save_prompt(body.text, name)}
+
+
+@app.get("/api/admin/summaries/{category_id}", dependencies=adm)
+async def admin_summaries(category_id: str):
+    out = await admin.summaries(category_id)
+    if out is None:
+        raise HTTPException(404, "Not found")
+    return out
+
+
+class SummarizeIn(BaseModel):
+    redo: bool = False  # also rewrite the ones that are up to date
+
+
+@app.post("/api/admin/summaries/{category_id}", dependencies=adm)
+async def admin_write_summaries(category_id: str, body: SummarizeIn):
+    out = await admin.write_summaries(category_id, body.redo)
+    if out is None:
+        raise HTTPException(404, "Not found")
+    return out
+
+
+class AskIn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    category_id: str | None = None  # none = every category's summaries
+
+
+@app.post("/api/admin/ask", dependencies=adm)
+async def admin_ask(body: AskIn):
+    try:
+        answer = await admin.ask_summaries(body.question.strip(), body.category_id or None)
+    except Exception as e:  # noqa: BLE001
+        log.warning("ask failed: %s", e)
+        raise HTTPException(502, "The AI didn’t answer. Try again.") from None
+    if answer is None:
+        raise HTTPException(400, "No summaries written yet")
+    return {"answer": answer}
 
 
 @app.get("/api/admin/compare", dependencies=adm)

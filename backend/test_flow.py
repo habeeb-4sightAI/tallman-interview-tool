@@ -7,6 +7,7 @@ import json
 import os
 from datetime import UTC, datetime
 
+os.environ["MONGODB_URI"] = "mongodb://127.0.0.1:27017"  # always local, never the database named in .env
 os.environ["MONGODB_DB"] = "tallman_discovery_selftest"
 os.environ["ADMIN_KEY"] = "selftest-key"
 
@@ -151,9 +152,14 @@ with TestClient(app) as c:
     assert text == "How long have you been at Tallman, and how long in this industry?", text
     assert calls[0]["left"] == 1 and calls[0]["main"] == "What is your name and role at Tallman?"
     assert calls[0]["thread"] == [("What is your name and role at Tallman?", "Inside sales.")]
+    assert calls[0]["earlier"] == [] and not calls[0]["left_out"], "the question's own thread is not repeated as earlier"
 
     meta, _ = chat(c, sid, "m3", "Five years.", said())
     assert meta["question_id"] == "G1.3"
+    # The AI remembers the part so far: every earlier exchange, as the interviewer said it.
+    assert calls[0]["earlier"] == [("What is your name and role at Tallman?", "Inside sales."),
+                                   ("What does that role involve day to day?",
+                                    "I take calls and emails from contractors and find them the right gear for each job.")]
 
     # Thin answer: code says it is thin; with no model probe the canned nudge is asked.
     meta, text = chat(c, sid, "m4", "Contractors mostly.", said())
@@ -220,15 +226,24 @@ with TestClient(app) as c:
     assert text == "I mean how thick the cable was. What size was the cable?" and meta["turn_type"] == "follow_up"
     assert turn("c2")["turn_type"] == "aside" and turn("c2")["parent_turn_id"] == turn("c1")["_id"]
 
-    meta, text = chat(c, cid, "c3", "About 750 kcmil, on a riser pole after the storm took the old one down.", said(say="Right."))
+    # A short reply to a follow-up is not thin; the same follow-up again is never asked: on to the next question.
+    meta, text = chat(c, cid, "c3", "About 750 kcmil.", said(say="Right.", follow_up="So what size was the cable?"))
     assert text == "Right. " + C2 and meta["question_id"] == "C2" and meta["progress"] == {"done": 1, "total": 10}
+    assert not calls[0]["thin"], "only the main answer must be full"
+    assert interview.same_question("Can you take me through the last time that came up?", "Earlier you said length. "
+                                   "Can you take me through the last time that choice came up?")
+    assert not interview.same_question("What do you mean by snakes?", "Who usually says snakes?")
     t = turn("c3")
     assert t["question_text"] == "What size was the cable?" and t["shown_text"] == "I mean how thick the cable was. What size was the cable?"
     assert calls[0]["question"] == "What size was the cable?" and calls[0]["main"] == C1 and calls[0]["left"] == 1
     assert [q for q, _ in calls[0]["thread"]] == [C1, "So storm work, and fast cuts on big cable. What size was the cable?"]
 
+    assert calls[0]["earlier"] == [], "C1 is still the question on the table"
+
     # "I don't want to answer that": skipped with their words kept, no detail nudge, next question.
     meta, text = chat(c, cid, "c4", "I don't want to answer that", said("decline"))
+    assert [a for _, a in calls[0]["earlier"]] == [rich, "What do you mean?", turn("c3")["answer_text"]]
+    assert calls[0]["earlier"][2][0] == "I mean how thick the cable was. What size was the cable?" and not calls[0]["left_out"]
     assert text == "No problem, we'll skip that one. " + C3 and meta["turn_type"] == "main" and meta["question_id"] == "C3"
     t = turn("c4")
     assert (t["answer_status"], t["answer_text"], t["answer_word_count"], t["intent"]) == ("skipped", "I don't want to answer that", 0, "decline")
@@ -543,6 +558,7 @@ with TestClient(app) as c:
     assert pr["model"] == settings.default("model.interviewer") and pr["turn_example"].startswith("Product category: Cutters\n")
     assert "Question on the table: What size was the cable?" in pr["turn_example"]
     assert pr["turn_example"].endswith("follow_ups_left: 1\nthin: true")
+    assert "Earlier in this part of the interview:\nInterviewer: Think of a recent customer" in pr["turn_example"]
 
     # A general question added while someone is part-way through that section is asked in order.
     g2, first = start(other, "G2")
@@ -562,13 +578,13 @@ with TestClient(app) as c:
     assert calls[0]["system"] == "You are a test interviewer." and meta["kind"] == "readback" and len(meta["readback"]) == 6
     assert tdb.turns.find_one({"client_msg_id": "g2_6"})["prompt_version"] == 2
     assert c.put(PR, json={"text": "You are a test interviewer.\n"}).json() == {"ok": True, "custom": True, "version": 2}
-    assert tdb.prompts.count_documents({}) == 2, "the same text again writes nothing"
+    assert tdb.prompts.count_documents({"name": "interviewer"}) == 2, "the same text again writes nothing"
     assert c.put(PR, json={"text": "   "}).json() == {"ok": True, "custom": False, "version": 3}, "empty means the starting text"
     assert c.put(PR, json={"text": "Another one."}).json() == {"ok": True, "custom": True, "version": 4}
     assert c.put(PR, json={"text": ai.SYSTEM + "\n"}).json() == {"ok": True, "custom": False, "version": 5}
     pr = c.get(PR).json()
     assert (pr["text"], pr["custom"], pr["updated_at"], pr["version"]) == (ai.SYSTEM, False, None, 5)
-    olds = list(tdb.prompts.find().sort("version", 1))
+    olds = list(tdb.prompts.find({"name": "interviewer"}).sort("version", 1))
     assert [(x["_id"], x["active"]) for x in olds] == [(f"interviewer@v{v}", v == 5) for v in range(1, 6)]
     assert [x["text"] for x in olds] == [ai.SYSTEM, "You are a test interviewer.", ai.SYSTEM, "Another one.", ai.SYSTEM]
     assert not tdb.settings.count_documents({}), "the prompt is not a setting"
@@ -694,7 +710,7 @@ with TestClient(app) as c:
     assert groups[0]["title"] == "What the interviewer says" and groups[0]["note"].startswith("Fixed sentences.")
     keys = [f["key"] for g in groups for f in g["fields"]]
     assert keys[:3] == ["say.greeting_category", "say.greeting_general", "say.more_detail"] and keys[-1] == "guard.praise"
-    assert len(keys) == len(settings.FIELDS) == 43
+    assert len(keys) == len(settings.FIELDS) == 45
     for g in groups:
         for f in g["fields"]:
             assert f["value"] == f["default"] and not f["custom"] and f["type"] in ("text", "long", "lines", "number"), f
@@ -760,7 +776,12 @@ with TestClient(app) as c:
     assert not calls[0]["thin"] and calls[0]["model"] == "test/model-x" and calls[0]["never_say"] == ["splendid"]
     meta, text = chat(fresh, g4, "s3", "How long is this?", said("ask_us", "Ages.", fact="how_long"))
     assert text == "Question 3 of 6 {oops}. " + G4[2]
+    # A small memory keeps the newest exchanges and says older ones were left out; skips show as "(skipped)".
+    t2 = tdb.turns.find_one({"client_msg_id": "s2"})
+    assert put({"limit.memory_words": len(f"{t2['shown_text']} {t2['answer_text']}".split())}).json()["ok"]
     meta, text = chat(fresh, g4, "s4", "The catalogue.", said(say="Great, the catalogue.", follow_up="Which one?"))
+    assert calls[0]["earlier"] == [(t2["shown_text"], "Shelf first.")] and calls[0]["left_out"]
+    assert put({"limit.memory_words": settings.default("limit.memory_words")}).json()["ok"]
     assert text == "Great, the catalogue. Which one?", "words no longer on the list may be said"
     assert tdb.sessions.find_one({"_id": g4})["pending"]["model"] == "test/model-x"
     chat(fresh, g4, "s5", "The printed one.", said())
@@ -891,6 +912,73 @@ with TestClient(app) as c:
     # Removing a category takes it out of shared questions; a question only it had goes.
     assert c.delete("/api/admin/categories/cat_004").json()["ok"]
     assert sorted(qb_q("C14")["category_ids"]) == [C5ID]
+
+    # ── Summaries: one per person per category, and questions answered from them ──
+    writes: list[dict] = []
+
+    async def fake_write(system, user, *, model, max_tokens=6000):
+        writes.append({"system": system, "user": user, "model": model})
+        if "BOOM" in user:
+            raise RuntimeError("model down")
+        return f"summary {len(writes)}"
+
+    ai.write = fake_write
+    assert c.post("/api/admin/categories", json={"names": ["Hot sticks"]}).json()["added"] == 1
+    hs = next(x["id"] for x in c.get("/api/admin/overview").json()["categories"] if x["name"] == "Hot sticks")
+    tdb.reps.insert_one({"_id": "rep_s", "name": "Sam Summary", "role": None, "invite_token": "tok_s",
+                         "created_at": None, "last_active_at": None})
+
+    def said_in(rep, n, text, status="answered", kind="main", q="What do customers call it?"):
+        tdb.turns.insert_one({**base, "_id": f"t_{rep}_{n}", "client_msg_id": f"m_{rep}_{n}", "rep_id": rep,
+                              "session_id": f"s_{rep}_{hs}", "category_id": hs, "question_text": q, "answer_text": text,
+                              "answer_status": status, "turn_type": kind, "answered_at": datetime(2026, 12, 1, n, tzinfo=UTC)})
+
+    said_in("rep_o", 1, "Hot sticks, or shotguns.")
+    said_in("rep_o", 2, "What do you mean?", "aside", "aside")
+    said_in("rep_o", 3, "", "skipped", q="What quick keywords point you to it?")
+    said_in("rep_s", 4, "Linemen say hot stick.")
+    SM = f"/api/admin/summaries/{hs}"
+    view = c.get(SM).json()
+    assert view["name"] == "Hot sticks" and [(p["name"], p["answers"], p["summary"]) for p in view["people"]] == [
+        ("Other Person", 2, None), ("Sam Summary", 1, None)], "side remarks don't count"
+    assert c.post(SM, json={}).json() == {"written": 2, "failed": 0}
+    mine = next(w for w in writes if "shotguns" in w["user"])
+    assert mine["system"] == ai.SUMMARY and mine["model"] == settings.default("model.summary")
+    assert mine["user"] == ("Product category: Hot sticks\n\nInterviewer: What do customers call it?\nTeam member: Hot sticks, or "
+                            "shotguns.\n\nInterviewer: What quick keywords point you to it?\nTeam member: (skipped)"), mine["user"]
+    view = c.get(SM).json()
+    assert all(p["summary"] and not p["summary"]["stale"] for p in view["people"])
+    assert c.post(SM, json={}).json() == {"written": 0, "failed": 0}, "nothing new to summarize"
+    said_in("rep_s", 5, "Also extendo sticks.")
+    assert [p["summary"]["stale"] for p in c.get(SM).json()["people"]] == [False, True], "answered more since"
+    assert c.post(SM, json={}).json() == {"written": 1, "failed": 0}
+    assert c.post(SM, json={"redo": True}).json() == {"written": 2, "failed": 0}
+    said_in("rep_o", 6, "BOOM")
+    kept = tdb.summaries.find_one({"rep_id": "rep_o", "category_id": hs})["text"]
+    assert c.post(SM, json={}).json() == {"written": 0, "failed": 1}
+    assert tdb.summaries.find_one({"rep_id": "rep_o", "category_id": hs})["text"] == kept, "a failure keeps the old one"
+    assert c.get("/api/admin/summaries/cat_nope").status_code == 404 and c.post("/api/admin/summaries/cat_nope", json={}).status_code == 404
+
+    # Asking: every summary of the category (or of all) goes to the model with whose it is.
+    r = c.post("/api/admin/ask", json={"question": "  What do linemen call it?  ", "category_id": hs}).json()
+    assert r == {"answer": f"summary {len(writes)}"} and writes[-1]["system"] == ai.ASK
+    assert "Category: Hot sticks\nTeam member: Sam Summary\n\nsummary" in writes[-1]["user"]
+    assert writes[-1]["user"].endswith("\n\n---\n\nQuestion: What do linemen call it?")
+    assert c.post("/api/admin/ask", json={"question": "Which category?"}).json()["answer"]
+    assert c.post("/api/admin/ask", json={"question": "x", "category_id": "cat_001"}).status_code == 400, "none written there"
+    assert c.post("/api/admin/ask", json={"question": "BOOM"}).status_code == 502
+    for method, url in [("get", SM), ("post", SM), ("post", "/api/admin/ask")]:
+        assert noadm.request(method, url, json={"question": "x"}).status_code == 401, (method, url)
+
+    # The summary and answer prompts are prompt-master entries of their own.
+    sp = c.get(f"{PR}?name=summary").json()
+    assert (sp["text"], sp["version"], sp["turn_example"], sp["model"]) == (ai.SUMMARY, 1, "", settings.default("model.summary"))
+    assert c.put(f"{PR}?name=summary", json={"text": "Summarize briefly."}).json() == {"ok": True, "custom": True, "version": 2}
+    assert c.post(SM, json={"redo": True}).json() == {"written": 1, "failed": 1} and writes[-1]["system"] == "Summarize briefly."
+    assert tdb.summaries.find_one({"rep_id": "rep_s"})["prompt_version"] == 2
+    assert c.get(f"{PR}?name=nope").status_code == 422
+    # Removing a person takes their summaries.
+    assert c.delete("/api/admin/reps/rep_s").json()["ok"] and not tdb.summaries.count_documents({"rep_id": "rep_s"})
 
     # A restart undoes nothing.
     assert put({"say.repeat": "Sure thing."}).json()["ok"]

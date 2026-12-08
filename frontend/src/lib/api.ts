@@ -268,6 +268,19 @@ export type PromptInfo = {
   version?: number
 }
 
+/** GET /admin/summaries/{category}: everyone who answered there, with their summary. */
+export type CategorySummaries = {
+  id: string
+  name: string
+  people: {
+    rep_id: string
+    name: string
+    answers: number
+    /** null = not written yet; stale = they answered more after it was written. */
+    summary: { text: string; written_at: string; stale: boolean } | null
+  }[]
+}
+
 export type SettingField = {
   key: string
   label: string

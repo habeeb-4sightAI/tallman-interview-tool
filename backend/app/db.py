@@ -8,7 +8,7 @@ from gridfs import AsyncGridFSBucket
 from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
 
-from .ai import SYSTEM
+from .ai import PROMPTS
 from .questions import QUESTIONS, SECTIONS
 
 _client: AsyncMongoClient | None = None
@@ -52,11 +52,13 @@ async def _setup() -> None:
     await db.auth_sessions.create_index("expires_at", expireAfterSeconds=0)
     await db.auth_sessions.create_index("rep_id")
     await db.confirmations.create_index([("rep_id", 1), ("section", 1), ("category_id", 1)])
+    await db.summaries.create_index("category_id")
 
     # The database is the master: the starting sets go in once, then the admin Questions and Prompt screens manage them.
-    if not await db.prompts.find_one({"name": "interviewer"}, {"_id": 1}):
-        await db.prompts.insert_one({"_id": "interviewer@v1", "name": "interviewer", "version": 1, "text": SYSTEM,
-                                     "active": True, "created_at": now()})
+    for name, text in PROMPTS.items():
+        if not await db.prompts.find_one({"name": name}, {"_id": 1}):
+            await db.prompts.insert_one({"_id": f"{name}@v1", "name": name, "version": 1, "text": text,
+                                         "active": True, "created_at": now()})
     if not await db.sections.find_one({}, {"_id": 1}):
         await db.sections.insert_many([{"_id": s["id"], "title": s["title"], "order": i}
                                        for i, s in enumerate(SECTIONS, 1)])

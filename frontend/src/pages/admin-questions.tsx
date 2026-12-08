@@ -245,8 +245,8 @@ export function AdminQuestions() {
         <h1 className="font-heading text-4xl tracking-[-0.02em]">Questions</h1>
         <p className="mt-2 max-w-3xl text-[15px] text-pretty text-muted-foreground tabular-nums">
           {general} in the general interview, {sharedQs.length} asked in every
-          category{single > 0 && `, ${single} for chosen categories only`}. A change
-          applies from the next question each person is asked.
+          category{single > 0 && `, ${single} for chosen categories only`}. A
+          change applies from the next question each person is asked.
         </p>
       </header>
 
@@ -1400,8 +1400,31 @@ function RemoveQuestion({
 
 // ── Prompt ────────────────────────────────────────────────────
 
+const PROMPTS = {
+  interviewer: {
+    tab: "Interviewer",
+    title: "Interviewer prompt",
+    about: "The standing instruction the AI interviewer gets on every turn.",
+  },
+  summary: {
+    tab: "Summary",
+    title: "Summary prompt",
+    about:
+      "How the AI writes one person’s summary of a category from everything they said there.",
+  },
+  ask: {
+    tab: "Answering",
+    title: "Answering prompt",
+    about: "How the AI answers a question from the summaries, under Summaries.",
+  },
+} as const
+type PromptName = keyof typeof PROMPTS
+
 export function AdminPrompt() {
-  const [info, reload] = useLoad<PromptInfo>("/admin/prompt")
+  const [params, setParams] = useSearchParams()
+  const p = params.get("p")
+  const name: PromptName = p === "summary" || p === "ask" ? p : "interviewer"
+  const [info, reload] = useLoad<PromptInfo>(`/admin/prompt?name=${name}`)
   const [text, setText] = useState("")
   const [saved, setSaved] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -1426,7 +1449,7 @@ export function AdminPrompt() {
         ok: boolean
         custom: boolean
         version?: number
-      }>("/admin/prompt", {
+      }>(`/admin/prompt?name=${name}`, {
         method: "PUT",
         json: { text: value },
       })
@@ -1437,8 +1460,8 @@ export function AdminPrompt() {
         toast.success(
           r.custom
             ? r.version !== undefined
-              ? `Saved as version ${r.version}. It applies from the next answer.`
-              : "Saved. It applies from the next answer."
+              ? `Saved as version ${r.version}.${name === "interviewer" ? " It applies from the next answer." : ""}`
+              : "Saved."
             : "That’s the built-in prompt."
         )
       reload()
@@ -1455,15 +1478,36 @@ export function AdminPrompt() {
     <main className="flex flex-col gap-8">
       <header className="animate-rise">
         <h1 className="font-heading text-4xl tracking-[-0.02em]">
-          Interviewer prompt
+          {PROMPTS[name].title}
         </h1>
         <p className="mt-2 max-w-3xl text-[15px] text-pretty text-muted-foreground">
-          The standing instruction the AI interviewer gets on every turn. Model:{" "}
+          {PROMPTS[name].about} Model:{" "}
           <span className="font-mono text-[13px] text-foreground">
             {info.model}
           </span>
           .
         </p>
+        <div
+          className="mt-4 flex flex-wrap gap-1 text-sm"
+          role="group"
+          aria-label="Prompt"
+        >
+          {(Object.keys(PROMPTS) as PromptName[]).map((k) => (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={k === name}
+              onClick={() => setParams(k === "interviewer" ? {} : { p: k })}
+              className={cn(
+                "h-10 rounded-full px-3.5 text-muted-foreground hover:text-foreground",
+                PRESS,
+                k === name && "bg-muted text-foreground"
+              )}
+            >
+              {PROMPTS[k].tab}
+            </button>
+          ))}
+        </div>
       </header>
 
       <Card
@@ -1527,76 +1571,79 @@ export function AdminPrompt() {
         </div>
       </Card>
 
-      <section
-        className="grid animate-rise items-start gap-6 lg:grid-cols-2"
-        style={rise(2)}
-      >
-        <Card className={CARD}>
-          <CardHeader>
-            <CardTitle className="font-heading text-2xl font-normal">
-              What this prompt can’t change
-            </CardTitle>
-            <CardDescription>These are set elsewhere.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <ul className="flex list-disc flex-col gap-2 pl-5 text-[15px] leading-snug text-pretty marker:text-faint">
-              <li>
-                The questions, their wording and their order. Edit those under{" "}
-                <Link
-                  to="/admin/questions"
-                  className="underline underline-offset-4 hover:text-muted-foreground"
-                >
-                  Questions
-                </Link>
-                .
-              </li>
-              <li>
-                How many follow-ups a question gets, and when a short answer is
-                asked for more detail. Set those under{" "}
-                <Link
-                  to="/admin/settings"
-                  className="underline underline-offset-4 hover:text-muted-foreground"
-                >
-                  Settings
-                </Link>
-                .
-              </li>
-              <li>
-                The fixed sentences: the answers about the interview itself, the
-                goodbye, the voice-mode apologies. Edit those under{" "}
-                <Link
-                  to="/admin/settings"
-                  className="underline underline-offset-4 hover:text-muted-foreground"
-                >
-                  Settings
-                </Link>
-                .
-              </li>
-              <li>
-                The words the interviewer never says. A reply that uses one, or
-                asks a question outside a follow-up, is dropped before it’s
-                spoken.
-              </li>
-            </ul>
-          </CardContent>
-        </Card>
-        <Card className={cn(CARD, "min-w-0")}>
-          <CardHeader>
-            <CardTitle className="font-heading text-2xl font-normal">
-              What the AI gets with each answer
-            </CardTitle>
-            <CardDescription className="text-pretty">
-              An example. The real one carries the current question, the
-              conversation on it so far and the person’s latest words.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <pre className="max-h-96 overflow-auto rounded-xl bg-muted p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
-              {info.turn_example}
-            </pre>
-          </CardContent>
-        </Card>
-      </section>
+      {name === "interviewer" && (
+        <section
+          className="grid animate-rise items-start gap-6 lg:grid-cols-2"
+          style={rise(2)}
+        >
+          <Card className={CARD}>
+            <CardHeader>
+              <CardTitle className="font-heading text-2xl font-normal">
+                What this prompt can’t change
+              </CardTitle>
+              <CardDescription>These are set elsewhere.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ul className="flex list-disc flex-col gap-2 pl-5 text-[15px] leading-snug text-pretty marker:text-faint">
+                <li>
+                  The questions, their wording and their order. Edit those under{" "}
+                  <Link
+                    to="/admin/questions"
+                    className="underline underline-offset-4 hover:text-muted-foreground"
+                  >
+                    Questions
+                  </Link>
+                  .
+                </li>
+                <li>
+                  How many follow-ups a question gets, and when a short answer
+                  is asked for more detail. Set those under{" "}
+                  <Link
+                    to="/admin/settings"
+                    className="underline underline-offset-4 hover:text-muted-foreground"
+                  >
+                    Settings
+                  </Link>
+                  .
+                </li>
+                <li>
+                  The fixed sentences: the answers about the interview itself,
+                  the goodbye, the voice-mode apologies. Edit those under{" "}
+                  <Link
+                    to="/admin/settings"
+                    className="underline underline-offset-4 hover:text-muted-foreground"
+                  >
+                    Settings
+                  </Link>
+                  .
+                </li>
+                <li>
+                  The words the interviewer never says. A reply that uses one,
+                  or asks a question outside a follow-up, is dropped before it’s
+                  spoken.
+                </li>
+              </ul>
+            </CardContent>
+          </Card>
+          <Card className={cn(CARD, "min-w-0")}>
+            <CardHeader>
+              <CardTitle className="font-heading text-2xl font-normal">
+                What the AI gets with each answer
+              </CardTitle>
+              <CardDescription className="text-pretty">
+                An example. The real one carries what was said earlier in this
+                part of the interview, the current question, the conversation on
+                it so far and the person’s latest words.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <pre className="max-h-96 overflow-auto rounded-xl bg-muted p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
+                {info.turn_example}
+              </pre>
+            </CardContent>
+          </Card>
+        </section>
+      )}
 
       <ItemDialog
         item={resetting ? info : null}

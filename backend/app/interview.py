@@ -1,6 +1,8 @@
 """The interview loop (TLMN-SPEC-001 §6): what to ask next, saving answers, read-back, home status."""
 
+import difflib
 import logging
+import re
 
 from pymongo.errors import DuplicateKeyError
 
@@ -19,6 +21,16 @@ def word_count(s: str) -> int:
 
 def section_of(question_id: str) -> str:
     return "C" if question_id.startswith("C") else question_id.split(".")[0]
+
+
+def same_question(a: str, b: str) -> bool:
+    """Whether two questions ask the same thing in nearly the same words (only the last sentence counts,
+    so a different lead-in doesn't hide a repeat)."""
+    def norm(s: str) -> str:
+        last = [x for x in re.split(r"(?<=[.!])\s+", s.strip()) if x][-1:] or [""]
+        return " ".join(re.findall(r"[a-z0-9']+", last[0].lower()))
+    # ponytail: a character match, measured on the trial's repeats (>= 0.75) and real new questions (<= 0.61).
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.75
 
 
 # ── Who is this ──────────────────────────────────────────────
@@ -82,10 +94,10 @@ async def section_questions(section: str, category_id: str | None = None) -> lis
             + [q for q in qs if category_id and category_id in cats_of(q)])
 
 
-async def system_prompt() -> tuple[str, int | None]:
-    """The active version of the interviewer prompt (collection `prompts`) and its version number."""
-    p = await D.db.prompts.find_one({"name": "interviewer", "active": True})
-    return (p["text"], p["version"]) if p else (ai.SYSTEM, None)
+async def system_prompt(name: str = "interviewer") -> tuple[str, int | None]:
+    """The active version of a prompt (collection `prompts`) and its version number."""
+    p = await D.db.prompts.find_one({"name": name, "active": True})
+    return (p["text"], p["version"]) if p else (ai.PROMPTS[name], None)
 
 
 async def _main_statuses(rep_id: str, category_id: str | None, qids: list[str]) -> dict[str, list[str]]:
@@ -239,10 +251,13 @@ async def _reply(s: dict, p: dict, turn: dict, cfg: dict) -> tuple[dict, dict | 
         "session_id": s["_id"], "question_id": p["question_id"],
         "answer_status": {"$in": ["answered", "aside"]}, "answered_at": {"$lt": turn["answered_at"]},
     }).sort("answered_at", 1).to_list()
+    earlier, left_out = await _earlier(s, turn["answered_at"], [t["_id"] for t in prior], cfg["limit.memory_words"])
     q = await D.db.questions.find_one({"question_id": p["question_id"], "version": p["question_version"]})
     words = turn["answer_text"]
-    asked_detail = p["turn_type"] == "more_detail" or any(t["turn_type"] == "more_detail" for t in prior)
-    thin = not asked_detail and not (q and q["short_ok"]) and word_count(words) < cfg["limit.thin_words"]
+    asked_detail = any(t["turn_type"] == "more_detail" for t in prior)
+    # Only the answer to the main question must be full; a short reply to a follow-up is normal.
+    thin = (p["turn_type"] == "main" and not asked_detail and not (q and q["short_ok"])
+            and word_count(words) < cfg["limit.thin_words"])
     used = sum(t["turn_type"] == "follow_up" for t in prior) + (p["turn_type"] == "follow_up")
     model, max_follow_ups = cfg["model.interviewer"], cfg["limit.follow_ups"]
     system, prompt_version = await system_prompt()
@@ -253,7 +268,7 @@ async def _reply(s: dict, p: dict, turn: dict, cfg: dict) -> tuple[dict, dict | 
             next((t["question_text"] for t in prior if t["turn_type"] == "main"), p["text"]),
             [(t.get("shown_text") or t["question_text"], t["answer_text"]) for t in prior],
             words, cat, thin, max(0, max_follow_ups - used), system=system,
-            model=model, never_say=cfg["guard.praise"].splitlines(),
+            model=model, never_say=cfg["guard.praise"].splitlines(), earlier=earlier, left_out=left_out,
         )
     except Exception as e:  # noqa: BLE001 — any model failure means: keep it as an answer and move on
         log.warning("conversation model failed, moving on: %s", e)
@@ -271,10 +286,13 @@ async def _reply(s: dict, p: dict, turn: dict, cfg: dict) -> tuple[dict, dict | 
 
     if kind in ("answer", "already_answered"):
         await mark()
+        follow = r["follow_up"]
+        if follow and any(same_question(follow, x) for x in [p["text"]] + [t["question_text"] for t in prior]):
+            follow = ""  # never the same question twice
         if kind == "answer" and thin:
-            nxt = ask(r["follow_up"] or cfg["say.more_detail"], "more_detail", model if r["follow_up"] else None)
-        elif kind == "answer" and r["follow_up"] and used < max_follow_ups:
-            nxt = ask(r["follow_up"], "follow_up", model)
+            nxt = ask(follow or cfg["say.more_detail"], "more_detail", model if follow else None)
+        elif kind == "answer" and follow and used < max_follow_ups:
+            nxt = ask(follow, "follow_up", model)
         else:
             nxt = await _advance(s)
         return await _land(s, p, nxt, say), None
@@ -312,6 +330,25 @@ async def _reply(s: dict, p: dict, turn: dict, cfg: dict) -> tuple[dict, dict | 
     # Never answer "what do you mean?" with only the same question again.
     say = say or {"clarify": cfg["say.clarify"], "off_topic": cfg["say.off_topic"]}.get(kind, "")
     return await _land(s, p, again, say), None
+
+
+async def _earlier(s: dict, before, skip: list[str], budget: int) -> tuple[list[tuple[str, str]], bool]:
+    """What was said in this part (every sitting of it) before `before`, as (interviewer, team member) pairs.
+
+    Newest first up to `budget` words, so a long part never outgrows the model: older exchanges are left out
+    (the flag says so), not summarized. Everything stays saved in `turns` either way.
+    """
+    sids = await D.db.sessions.distinct("_id", {"rep_id": s["rep_id"], "section": s["section"], "category_id": s["category_id"]})
+    out, used = [], 0
+    async for t in D.db.turns.find({"session_id": {"$in": sids}, "answered_at": {"$lt": before}, "_id": {"$nin": skip}}
+                                   ).sort("answered_at", -1):
+        said = t.get("shown_text") or t["question_text"]
+        heard = t["answer_text"] or {"skipped": "(skipped)", "dont_know": "(didn't know)"}.get(t["answer_status"], "")
+        used += word_count(said) + word_count(heard)
+        if used > budget:
+            return out[::-1], True
+        out.append((said, heard))
+    return out[::-1], False
 
 
 async def _land(s: dict, p: dict, nxt: dict | None, say: str = "") -> dict:

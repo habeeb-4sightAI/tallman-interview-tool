@@ -12,6 +12,7 @@ import {
 } from "@/pages/admin"
 import { AdminPrompt, AdminQuestions } from "@/pages/admin-questions"
 import { AdminSettings } from "@/pages/admin-settings"
+import { AdminSummaries } from "@/pages/admin-summaries"
 import { SetPasswordPage, SignInPage } from "@/pages/auth"
 import { HomePage } from "@/pages/home"
 import { InterviewPage } from "@/pages/interview"
@@ -30,6 +31,7 @@ createRoot(document.getElementById("root")!).render(
           <Route path="rep/:repId" element={<AdminRep />} />
           <Route path="compare" element={<AdminCompare />} />
           <Route path="questions" element={<AdminQuestions />} />
+          <Route path="summaries" element={<AdminSummaries />} />
           <Route path="prompt" element={<AdminPrompt />} />
           <Route path="settings" element={<AdminSettings />} />
         </Route>
