@@ -738,8 +738,13 @@ async def write_story(category_id: str) -> tuple[int, str] | None:
     # People are numbered, not named: the story never carries names.
     answers = "\n\n".join(f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r])}"
                            for i, r in enumerate(reps, 1))
+    # The real category names, so "When it's not this category" points at one that exists (never a made-up name).
+    others = await D.db.categories.find({"_id": {"$ne": category_id}}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
     user = (f"Category: {cat['name']}\nProduct types: {', '.join(cat.get('subcategories') or []) or '(none listed)'}\n\n"
-            f"Interview answers:\n{answers or '(none yet)'}\n\nResearch notes:\n{research or '(none)'}")
+            f"Interview answers:\n{answers or '(none yet)'}\n\nResearch notes:\n{research or '(none)'}\n\n"
+            "Tallman's other categories. Under \"When it's not this category\", name the category it belongs to "
+            "exactly as written here, or write \"Not sure\" when none fits:\n"
+            + "\n".join(f"- {c['name']}: {', '.join(c.get('subcategories') or []) or '(no product types listed)'}" for c in others))
     system, version = await interview_prompt("story")
     model = (await settings.load())["model.summary"]
     try:

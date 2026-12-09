@@ -1029,7 +1029,11 @@ with TestClient(app) as c:
                                 "Interviewer: What do customers call it?\nTeam member: Hot sticks, or shotguns."), w["user"]
     assert "Team member 2:\nInterviewer: What do customers call it?\nTeam member: Linemen say hot stick." in w["user"]
     assert "Sam" not in w["user"] and "Other Person" not in w["user"] and "What do you mean?" not in w["user"]
-    assert w["user"].endswith("Research notes:\nHot sticks are insulated poles.")
+    assert "Research notes:\nHot sticks are insulated poles.\n\nTallman's other categories." in w["user"]
+    assert "\n- Hot sticks:" not in w["user"], "only the other categories"
+    others = [x for x in tdb.categories.find({"_id": {"$ne": hs}}).sort("_id", 1)]
+    assert others and w["user"].endswith("\n".join(
+        f"- {x['name']}: {', '.join(x.get('subcategories') or []) or '(no product types listed)'}" for x in others)), w["user"][-400:]
     st = c.get(SM).json()["story"]
     assert st["text"] == f"summary {len(writes)}" and not st["stale"] and tdb.stories.find_one()["prompt_version"] == 1
     assert c.put(RS, json={"text": "Changed."}).json()["ok"] and c.get(SM).json()["story"]["stale"], "new research"
