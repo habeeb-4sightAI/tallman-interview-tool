@@ -189,7 +189,7 @@ async def overview() -> dict:
     answered = [t for t in turns if t["answer_status"] == "answered"]
     return {
         "insights": _insights(reps, rows, turns),
-        "can_send_email": invites.smtp_ready(),
+        "can_send_email": invites.can_send(),
         "rows": rows,
         "part_a": part_a,
         # Coverage: how many people have started and finished each category.

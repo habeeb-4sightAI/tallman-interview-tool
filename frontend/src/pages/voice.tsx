@@ -612,7 +612,7 @@ export function VoiceMode(p: {
       role="dialog"
       aria-modal="true"
       aria-label="Voice mode"
-      className="fixed inset-0 z-50 flex animate-in flex-col bg-background duration-300 fade-in"
+      className="fixed inset-x-0 top-0 bottom-(--footer-space) z-50 flex animate-in flex-col bg-background duration-300 fade-in"
     >
       <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 px-5 py-4 sm:px-8">
         <Logo className="h-9" />
@@ -705,7 +705,7 @@ export function VoiceMode(p: {
         )}
       </div>
 
-      <div className="flex flex-col items-center gap-4 px-6 pt-4 pb-[max(2rem,env(safe-area-inset-bottom))]">
+      <div className="flex flex-col items-center gap-4 px-6 pt-4 pb-8">
         <div className="flex items-start gap-5">
           <RoundButton
             label={phase === "paused" ? "Resume" : "Pause"}

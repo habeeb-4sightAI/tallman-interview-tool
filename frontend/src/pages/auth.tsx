@@ -2,7 +2,7 @@ import { ArrowRightIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
-import { Logo, PoweredBy } from "@/components/logo"
+import { Logo } from "@/components/logo"
 import { Button } from "@/components/ui/button"
 import {
   Field,
@@ -38,7 +38,7 @@ const reason = (e: unknown, fallback: string) => {
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center px-6 py-12">
+    <main className="mx-auto flex min-h-page w-full max-w-sm flex-col justify-center px-6 py-12">
       <div className="flex animate-rise items-center gap-3">
         <Logo className="h-11" />
         <span className="text-sm font-medium tracking-tight text-muted-foreground">
@@ -46,7 +46,6 @@ function Shell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       {children}
-      <PoweredBy className="mt-12" />
     </main>
   )
 }
@@ -68,7 +67,7 @@ export function SignInPage() {
 
   if (checking)
     return (
-      <div className="flex min-h-dvh items-center justify-center">
+      <div className="flex min-h-page items-center justify-center">
         <Spinner className="text-muted-foreground" />
       </div>
     )
@@ -188,7 +187,7 @@ export function SetPasswordPage() {
     )
   if (!info)
     return (
-      <div className="flex min-h-dvh items-center justify-center">
+      <div className="flex min-h-page items-center justify-center">
         <Spinner className="text-muted-foreground" />
       </div>
     )

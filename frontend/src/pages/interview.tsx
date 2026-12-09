@@ -101,7 +101,7 @@ export function InterviewPage() {
     )
   if (!view)
     return (
-      <div className="flex h-dvh items-center justify-center">
+      <div className="flex h-page items-center justify-center">
         <Spinner className="text-muted-foreground" />
       </div>
     )
@@ -267,7 +267,7 @@ function Interview({ view }: { view: SessionView }) {
   }, [stopId])
 
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-page flex-col">
       <header className="shrink-0">
         <div className="mx-auto flex h-14 max-w-2xl items-center gap-2 px-2 sm:px-3">
           <Button
@@ -417,7 +417,7 @@ function Interview({ view }: { view: SessionView }) {
       {voice && (
         <Suspense
           fallback={
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-background">
+            <div className="fixed inset-x-0 top-0 bottom-(--footer-space) z-50 flex items-center justify-center bg-background">
               <Spinner className="text-muted-foreground" />
             </div>
           }
@@ -582,7 +582,7 @@ function Composer(p: {
   const hasText = !!p.text.trim()
   const canSend = hasText && !p.busy
   return (
-    <div className="shrink-0 bg-gradient-to-t from-background from-70% to-transparent pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+    <div className="shrink-0 bg-gradient-to-t from-background from-70% to-transparent pt-3 pb-4">
       <div className="mx-auto max-w-2xl px-3 sm:px-4">
         <InputGroup className="h-auto rounded-[1.75rem] border-0 bg-card p-2 shadow-card has-disabled:bg-card has-disabled:opacity-100 has-[textarea:focus-visible]:ring-3 has-[textarea:focus-visible]:ring-foreground/10 dark:bg-card">
           {p.rec.recording ? (

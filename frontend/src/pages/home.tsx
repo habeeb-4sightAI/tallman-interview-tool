@@ -9,7 +9,7 @@ import {
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
 
-import { Logo, PoweredBy } from "@/components/logo"
+import { Logo } from "@/components/logo"
 import { AnimatedCounter } from "@/components/ui/animated-counter"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
@@ -98,7 +98,7 @@ export function HomePage() {
     )
   if (!home)
     return (
-      <div className="flex min-h-dvh items-center justify-center">
+      <div className="flex min-h-page items-center justify-center">
         <Spinner className="text-muted-foreground" />
       </div>
     )
@@ -111,7 +111,7 @@ export function HomePage() {
     home.sections.find((s) => s.status.state !== "done")?.id
 
   return (
-    <div className="min-h-dvh">
+    <div className="min-h-page">
       <TopBar name={home.name} role={home.role} email={home.email} />
 
       <main className="mx-auto max-w-6xl px-5 pt-8 pb-24 sm:px-8 sm:pt-12">
@@ -143,7 +143,6 @@ export function HomePage() {
             <HowItWorks open={home.first_visit} />
           </aside>
         </div>
-        <PoweredBy className="mt-16 justify-center" />
       </main>
     </div>
   )

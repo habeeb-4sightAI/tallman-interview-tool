@@ -28,7 +28,7 @@ import {
   useSearchParams,
 } from "react-router"
 
-import { Logo, PoweredBy } from "@/components/logo"
+import { Logo } from "@/components/logo"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -128,7 +128,7 @@ export function AdminShell() {
 
   if (state === "checking")
     return (
-      <div className="flex min-h-dvh items-center justify-center">
+      <div className="flex min-h-page items-center justify-center">
         <Spinner className="text-muted-foreground" />
       </div>
     )
@@ -140,7 +140,7 @@ export function AdminShell() {
       isActive && "bg-muted text-foreground"
     )
   return (
-    <div className="min-h-dvh">
+    <div className="min-h-page">
       <header className="sticky top-0 z-20 border-b bg-background/80 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center gap-4 px-5 text-sm sm:gap-6 sm:px-8">
           <Link
@@ -191,7 +191,6 @@ export function AdminShell() {
       </header>
       <div className="mx-auto max-w-6xl px-5 pt-8 pb-24 sm:px-8 sm:pt-10">
         <Outlet />
-        <PoweredBy className="mt-16 justify-center" />
       </div>
     </div>
   )
@@ -201,7 +200,7 @@ function SignIn({ onIn }: { onIn: () => void }) {
   const [key, setKey] = useState("")
   const [busy, setBusy] = useState(false)
   return (
-    <main className="mx-auto flex min-h-dvh max-w-sm flex-col justify-center px-6">
+    <main className="mx-auto flex min-h-page max-w-sm flex-col justify-center px-6">
       <form
         className="animate-rise"
         onSubmit={async (e) => {
@@ -240,7 +239,6 @@ function SignIn({ onIn }: { onIn: () => void }) {
           </Button>
         </FieldGroup>
       </form>
-      <PoweredBy className="mt-12" />
     </main>
   )
 }
