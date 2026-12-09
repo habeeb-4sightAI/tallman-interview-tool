@@ -5,9 +5,9 @@
 
 ## Run locally
 
-Needs MongoDB running locally, `uv`, and `pnpm`.
+Needs `uv`, `pnpm`, and a MongoDB database: `MONGODB_URI` in `backend/.env` is the one the app uses (an Atlas address, or `mongodb://127.0.0.1:27017` for MongoDB on this machine).
 
-1. `cp backend/.env.example backend/.env` and set `OPENROUTER_API_KEY` and `ADMIN_KEY`.
+1. `cp backend/.env.example backend/.env` and set `MONGODB_URI`, `OPENROUTER_API_KEY` and `ADMIN_KEY`.
 2. Backend: `cd backend && uv run uvicorn app.main:app --reload --port 8000`
 3. Frontend: `cd frontend && pnpm install && pnpm dev` → http://localhost:5173
 
@@ -23,7 +23,7 @@ One-process mode: `cd frontend && pnpm build`, then the backend also serves the 
 
 ## How the interviewer talks
 
-Each message from the person goes to one model call (`ai.converse`) that works out what they meant: an answer, a refusal, "I don't know", a request to clarify or repeat, a question about the interview, small talk, or "let's stop". The model words one short spoken line; code keeps the question list, its exact wording, the follow-up limits and every saving rule (`interview._reply`). The model's instructions are the active version of the prompt in the `prompts` collection, edited in the admin **Prompt** screen. Things said that are not answers are saved as asides and never counted. Questions about the interview are answered from fixed sentences (the **Answers about the interview** settings), not by the model.
+Each message from the person goes to one model call (`ai.converse`) that works out what they meant: an answer, a refusal, "I don't know", a request to clarify or repeat, a question about the interview, small talk, or "let's stop". The model words one short spoken line; code keeps the question list, its exact wording, the follow-up limits and every saving rule (`interview._reply`). The model's instructions are the active version of the prompt in the `prompts` collection, edited in the admin **Prompt** screen. Each turn the model also sees what was said earlier in the same part (every sitting of it), newest first up to the **Earlier conversation the AI remembers** limit (4,000 words to start); older exchanges are left out, not summarized, and stay saved in full. Things said that are not answers are saved as asides and never counted. Only the answer to a main question has to be full (a short one gets one request for more); a short reply to a follow-up is fine, "that's all" moves on, and code never asks the same follow-up twice (`interview.same_question`). Questions about the interview are answered from fixed sentences (the **Answers about the interview** settings), not by the model.
 
 ## What the admin can change (no rebuild)
 
@@ -37,15 +37,17 @@ Everything an admin may want to change lives in MongoDB. The code holds only the
 - **Edit** changes the wording or the flags. If anyone has already answered the question, or has it on screen right now, new wording becomes a new version and the earlier answers keep the wording they were given. If nobody has, the wording is simply replaced.
 - **Remove** deletes a question nobody has been asked. A question with answers is kept with its answers (they stay in the export) and is just no longer asked; it can be put back with **Restore**.
 
-**Prompt** screen. The instructions the interviewer model gets, with an example of the message it receives each turn. The `prompts` collection is the prompt master: every save is a new version, only one is active, and old versions are never changed or deleted. Saving it empty goes back to the starting text in `ai.py` (as a new version). Each answer the model looked at records the prompt version it used (`prompt_version`, also in the export). The prompt only changes how the model reads answers and words its line; it cannot change the question list, the follow-up limits or the fixed answers about the interview.
+**Summaries** screen. The AI writes one summary per person per category from everything they said there (asides left out), on demand; one marked out of date gets rewritten by the same button. **Ask the summaries** answers a question from the written summaries of one category or of all, saying whose summary each point comes from: the quick test of whether the summaries are enough for the assistant. Summaries live in the `summaries` collection and go when their person or category is removed. The same screen holds each category's **story**: one text written from everyone's answers plus the category's **research notes** (what its products are and do, kept on the category), in five sections: what it does, what customers call it, key and heavy-duty terms, how requests sound, and when it's not this category. Each section after the first is a list of short `- term | note` lines, so the screen draws them as name cards, a term table, request bubbles and lookalike rows, with the keywords as tags. Every line ends with where it came from: `[said]` (a team member said it), `[workbook]` (Tallman's own product data: the product types, or the workbook block of the research notes), `[web]` (a research-notes block marked as from public web pages, not yet checked by Tallman), `[notes]` (other research notes) or `[inferred]` (the AI's own reading, such as a request that never names the product). Research notes are made of blocks that each start with a line saying where they come from; when someone at Tallman checks a web block, they change its first line to say who and when. **Ask** answers every question twice, from the summaries and from the stories, side by side, both alongside every category's name and product types. `backend/load_research.py` fills every category's research notes from Tallman's placement workbook (products per type, the old catalog section, placement notes, and same or similar names in other categories), with no AI; run again after the workbook changes, and only its own block is replaced, so notes typed in the admin stay. Stories live in the `stories` collection; a story is marked out of date when anyone answers more or the notes change, and goes when its category or any person in it is removed.
+
+**Prompt** screen. Four prompts, each with its own versions: the **Interviewer** (with an example of the message it receives each turn), the **Summary** prompt, the **Story** prompt (the five sections, a rule for each and worked examples) and the **Answering** prompt used under Summaries. The `prompts` collection is the prompt master: every save is a new version, only one is active, and old versions are never changed or deleted. Saving it empty goes back to the starting text in `ai.py` (as a new version). Each answer the model looked at records the prompt version it used (`prompt_version`, also in the export). The prompt only changes how the model reads answers and words its line; it cannot change the question list, the follow-up limits or the fixed answers about the interview.
 
 **Settings** screen, in groups:
 
 - **What the interviewer says**: the greetings and every fixed sentence (the detail nudge, after Skip or I don't know, repeat, clarify, goodbye, the read-back and done lines).
 - **Answers about the interview**: the exact sentences said when someone asks how long it takes, who reads it, and so on.
 - **Voice mode**: what is said when voice mode can't understand or loses the line, the nudge, and how long it waits before nudging.
-- **Limits**: words for a full answer, follow-ups and side remarks per question, and the length that is always an answer.
-- **AI models**: the OpenRouter ids for the interviewer, speech to text and the voice, and the voice name. `DECISION_MODEL`, `STT_MODEL`, `TTS_MODEL`, `TTS_VOICE` and `INVITE_SIGNATURE` in `.env` are only the starting values.
+- **Limits**: words for a full answer, follow-ups and side remarks per question, the length that is always an answer, and how much of the earlier conversation the AI remembers.
+- **AI models**: the OpenRouter ids for the interviewer, the summaries, speech to text and the voice, and the voice name. `DECISION_MODEL`, `STT_MODEL`, `TTS_MODEL`, `TTS_VOICE` and `INVITE_SIGNATURE` in `.env` are only the starting values.
 - **Invite email**: subject, body and signature. The body must keep `{setup_link}`.
 - **Words the interviewer never says**: if the model's line contains one, the line is dropped.
 
@@ -74,6 +76,6 @@ Transaction data, written as people use the tool:
 
 ## Check
 
-`cd backend && uv run python test_flow.py` — runs the whole interview loop and admin API against a throwaway database (no OpenRouter calls).
+`cd backend && uv run python test_flow.py` — runs the whole interview loop and admin API against a throwaway database on the local MongoDB (never the database in `.env`; no OpenRouter calls).
 
 `cd backend && uv run python eval_conversation.py` — sends about 20 real sentences to the real model and checks each is understood correctly (small OpenRouter cost). It uses the starting prompt in `ai.py` and the starting settings, not the versions saved in the admin.

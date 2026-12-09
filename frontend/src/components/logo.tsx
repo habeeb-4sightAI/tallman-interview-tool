@@ -10,3 +10,15 @@ export function Logo({ className }: { className?: string }) {
     />
   )
 }
+
+/** Our own mark, kept small and quiet so Tallman stays the brand on screen. */
+export function PoweredBy({ className }: { className?: string }) {
+  return (
+    <div
+      className={cn("flex items-center gap-2 text-xs text-faint", className)}
+    >
+      Powered by
+      <img src="/4sightai-logo.png" alt="4SightAI" className="h-6 w-auto" />
+    </div>
+  )
+}

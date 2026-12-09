@@ -101,12 +101,18 @@ GROUPS = [
          "hint": "Questions back, small talk and the like before the interview moves on.", "default": 2},
         {"key": "limit.long_words", "label": "Words that are always an answer", "type": "number", "min": 5, "max": 200,
          "hint": "Anything longer is saved as an answer, whatever the AI calls it.", "default": 25},
+        {"key": "limit.memory_words", "label": "Earlier conversation the AI remembers", "type": "number", "min": 0, "max": 20000,
+         "hint": "In words. Each turn the AI sees this part of the interview up to this many words, newest first; "
+                 "older words are left out, never lost. 0 turns its memory off.", "default": 4000},
     ]},
     {"id": "models", "title": "AI models",
      "note": "OpenRouter model ids. With a wrong id the interviewer falls back to plain questions and voice stops working, "
              "so change one at a time and try it.", "fields": [
          {"key": "model.interviewer", "label": "Interviewer", "type": "text", "env": "DECISION_MODEL",
           "hint": "Reads each answer and words the reply. Needs JSON schema output.", "default": "anthropic/claude-haiku-5.5"},
+         {"key": "model.summary", "label": "Summaries", "type": "text",
+          "hint": "Writes each person’s summary and each category’s story, and answers questions from them.",
+          "default": "anthropic/claude-sonnet-5.5"},
          {"key": "model.speech_to_text", "label": "Speech to text", "type": "text", "env": "STT_MODEL",
           "hint": "Turns recordings into text.", "default": "openai/gpt-4o-transcribe"},
          {"key": "model.voice", "label": "Voice", "type": "text", "env": "TTS_MODEL",
@@ -145,7 +151,7 @@ Thanks,
      "note": "If the AI’s line contains one of these, the line is dropped and a plain one is used.", "fields": [
          {"key": "guard.praise", "label": "Never-say words", "type": "lines", "hint": "One word or phrase per line.",
           "default": "great\nawesome\nexcellent\nperfect\namazing\nwonderful\ninteresting\ngood point\ngood answer\nnice\n"
-                     "love that\nthanks for sharing\nthank you"},
+                     "love that\nthanks for sharing\nthank you\ngood\nthanks\nhelpful"},
      ]},
 ]
 

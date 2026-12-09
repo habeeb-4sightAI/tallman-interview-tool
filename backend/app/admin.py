@@ -1,14 +1,19 @@
-"""Admin views: overview table, transcripts, compare, export, question bank, prompt."""
+"""Admin views: overview table, transcripts, compare, export, question bank, prompts, summaries."""
 
+import asyncio
 import csv
 import io
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 
 from . import ai, invites, settings
 from . import db as D
 from .interview import _asked_sections, cats_of, part_a_sections, section_of
+from .interview import system_prompt as interview_prompt
+
+log = logging.getLogger("admin")
 
 
 def _thread_words(turns: list[dict]) -> list[dict]:
@@ -249,6 +254,9 @@ async def _purge(q: dict, audio_q: dict) -> dict:
     answers = (await D.db.turns.delete_many(q)).deleted_count
     await D.db.sessions.delete_many(q)
     await D.db.confirmations.delete_many(q)
+    await D.db.summaries.delete_many(q)
+    # A story holds everyone's words in its category: it goes when any of them, or the category, goes.
+    await D.db.stories.delete_many({"rep_ids": q["rep_id"]} if "rep_id" in q else q)
     return {"answers": answers, "recordings": len(files)}
 
 
@@ -559,39 +567,191 @@ async def move_section(section_id: str, up: bool) -> bool | None:
 # ── Prompt ───────────────────────────────────────────────────
 
 
-async def prompt() -> dict:
-    p = await D.db.prompts.find_one({"name": "interviewer", "active": True})
-    text = p["text"] if p else ai.SYSTEM
-    custom = text.strip() != ai.SYSTEM.strip()
+async def prompt(name: str = "interviewer") -> dict:
+    """`name` is one of ai.PROMPTS."""
+    p = await D.db.prompts.find_one({"name": name, "active": True})
+    default = ai.PROMPTS[name]
+    text = p["text"] if p else default
+    custom = text.strip() != default.strip()
+    cfg = await settings.load()
     return {
         "text": text,
-        "default": ai.SYSTEM,
+        "default": default,
         "custom": custom,
         "updated_at": p["created_at"] if p and custom else None,
-        "model": (await settings.load())["model.interviewer"],
-        "turn_example": ai.turn_example(),
+        "model": cfg["model.interviewer"] if name == "interviewer" else cfg["model.summary"],
+        "turn_example": ai.turn_example() if name == "interviewer" else "",
         "version": p["version"] if p else None,
     }
 
 
-async def save_prompt(text: str) -> dict:
+async def save_prompt(text: str, name: str = "interviewer") -> dict:
     """A new active version, unless the text is the active one already. Old versions are kept as they are.
 
-    Empty text means the starting text (`ai.SYSTEM`). Returns {"custom", "version"}.
+    Empty text means the starting text (`ai.PROMPTS[name]`). Returns {"custom", "version"}.
     """
-    text = text.strip() or ai.SYSTEM
-    custom = text.strip() != ai.SYSTEM.strip()
-    cur = await D.db.prompts.find_one({"name": "interviewer", "active": True})
+    default = ai.PROMPTS[name]
+    text = text.strip() or default
+    custom = text.strip() != default.strip()
+    cur = await D.db.prompts.find_one({"name": name, "active": True})
     if cur and text == cur["text"]:
         return {"custom": custom, "version": cur["version"]}
-    top = await D.db.prompts.find_one({"name": "interviewer"}, sort=[("version", -1)])
+    top = await D.db.prompts.find_one({"name": name}, sort=[("version", -1)])
     v = (top["version"] if top else 0) + 1
-    _id = f"interviewer@v{v}"
-    await D.db.prompts.insert_one({"_id": _id, "name": "interviewer", "version": v, "text": text,
+    _id = f"{name}@v{v}"
+    await D.db.prompts.insert_one({"_id": _id, "name": name, "version": v, "text": text,
                                    "active": False, "created_at": D.now()})
     # One update: the new version becomes the only active one.
-    await D.db.prompts.update_many({"name": "interviewer"}, [{"$set": {"active": {"$eq": ["$_id", _id]}}}])
+    await D.db.prompts.update_many({"name": name}, [{"$set": {"active": {"$eq": ["$_id", _id]}}}])
     return {"custom": custom, "version": v}
+
+
+# ── Summaries: one per person per category ───────────────────
+
+
+async def _conversation(rep_id: str, category_id: str) -> list[dict]:
+    """Everything this person said in this category, every sitting, in order. Side remarks left out."""
+    return await D.db.turns.find({"rep_id": rep_id, "category_id": category_id, "answer_status": {"$ne": "aside"}},
+                                 {"question_text": 1, "answer_text": 1, "answer_status": 1, "answered_at": 1}
+                                 ).sort("answered_at", 1).to_list()
+
+
+def _transcript(turns: list[dict]) -> str:
+    said = {"skipped": "(skipped)", "dont_know": "(didn't know)"}
+    return "\n\n".join(f"Interviewer: {t['question_text']}\nTeam member: {t['answer_text'] or said.get(t['answer_status'], '')}"
+                       for t in turns)
+
+
+async def summaries(category_id: str) -> dict | None:
+    """Everyone who answered in this category, with their summary (None if not written) and
+    whether it's out of date (they answered more after it was written). None if no such category."""
+    cat = await D.db.categories.find_one({"_id": category_id})
+    if not cat:
+        return None
+    last: dict[str, dict] = {}
+    async for t in D.db.turns.find({"category_id": category_id, "answer_status": {"$ne": "aside"}},
+                                   {"rep_id": 1, "answered_at": 1}):
+        cur = last.setdefault(t["rep_id"], {"n": 0, "at": t["answered_at"]})
+        cur["n"] += 1
+        cur["at"] = max(cur["at"], t["answered_at"])
+    sums = {s["rep_id"]: s async for s in D.db.summaries.find({"category_id": category_id})}
+    names = {r["_id"]: r["name"] for r in await D.db.reps.find({"_id": {"$in": list(last)}}, {"name": 1}).to_list()}
+    people = [{
+        "rep_id": rid,
+        "name": names.get(rid, "Removed person"),
+        "answers": x["n"],
+        "summary": {"text": s["text"], "written_at": s["written_at"], "stale": s["answered_through"] < x["at"]}
+        if (s := sums.get(rid)) else None,
+    } for rid, x in last.items()]
+    people.sort(key=lambda p: p["name"].lower())
+    st = await D.db.stories.find_one({"_id": category_id})
+    latest = max((x["at"] for x in last.values()), default=None)
+    story = None
+    if st:
+        # Out of date once anyone answers more, someone's answers are removed, or the research notes change.
+        through = st["answered_through"]
+        stale = ((latest is not None and (through is None or latest > through)) or set(st["rep_ids"]) - set(last)
+                 or st["research"] != (cat.get("research") or ""))
+        story = {"text": st["text"], "written_at": st["written_at"], "stale": bool(stale)}
+    return {"id": category_id, "name": cat["name"], "people": people,
+            "research": cat.get("research") or "", "story": story}
+
+
+async def write_summaries(category_id: str, redo: bool) -> dict | None:
+    """Writes the summaries that are missing or out of date (every one with `redo`), all at once.
+    Returns {"written", "failed"}; None if no such category."""
+    view = await summaries(category_id)
+    if view is None:
+        return None
+    todo = [p for p in view["people"] if redo or not p["summary"] or p["summary"]["stale"]]
+    system, version = await interview_prompt("summary")
+    model = (await settings.load())["model.summary"]
+
+    async def one(p: dict) -> bool:
+        turns = await _conversation(p["rep_id"], category_id)
+        try:
+            text = await ai.write(system, f"Product category: {view['name']}\n\n{_transcript(turns)}", model=model)
+        except Exception as e:  # noqa: BLE001
+            log.warning("summary for %s in %s failed: %s", p["rep_id"], category_id, e)
+            return False
+        await D.db.summaries.replace_one({"_id": f"{p['rep_id']}:{category_id}"}, {
+            "rep_id": p["rep_id"], "category_id": category_id, "text": text,
+            "answered_through": turns[-1]["answered_at"], "turns": len(turns),
+            "model": model, "prompt_version": version, "written_at": D.now(),
+        }, upsert=True)
+        return True
+
+    done = await asyncio.gather(*(one(p) for p in todo))
+    return {"written": sum(done), "failed": len(done) - sum(done)}
+
+
+async def save_research(category_id: str, text: str) -> bool:
+    """The category's research notes (what its products are and do), master data the story is written from."""
+    res = await D.db.categories.update_one({"_id": category_id}, {"$set": {"research": text.strip()}})
+    return bool(res.matched_count)
+
+
+async def write_story(category_id: str) -> tuple[int, str] | None:
+    """One story for the category from everyone's answers plus its research notes. None when written,
+    else (HTTP status, message)."""
+    cat = await D.db.categories.find_one({"_id": category_id})
+    if not cat:
+        return 404, "Not found"
+    turns = await D.db.turns.find({"category_id": category_id, "answer_status": {"$ne": "aside"}},
+                                  {"rep_id": 1, "question_text": 1, "answer_text": 1, "answer_status": 1, "answered_at": 1}
+                                  ).sort("answered_at", 1).to_list()
+    research = cat.get("research") or ""
+    if not turns and not research:
+        return 400, "Nobody has answered here and there are no research notes yet"
+    reps = list(dict.fromkeys(t["rep_id"] for t in turns))
+    # People are numbered, not named: the story never carries names.
+    answers = "\n\n".join(f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r])}"
+                           for i, r in enumerate(reps, 1))
+    user = (f"Category: {cat['name']}\nProduct types: {', '.join(cat.get('subcategories') or []) or '(none listed)'}\n\n"
+            f"Interview answers:\n{answers or '(none yet)'}\n\nResearch notes:\n{research or '(none)'}")
+    system, version = await interview_prompt("story")
+    model = (await settings.load())["model.summary"]
+    try:
+        text = await ai.write(system, user, model=model)
+    except Exception as e:  # noqa: BLE001
+        log.warning("story for %s failed: %s", category_id, e)
+        return 502, "The AI didn’t write the story. Try again."
+    await D.db.stories.replace_one({"_id": category_id}, {
+        "category_id": category_id, "text": text, "rep_ids": reps, "research": research,
+        "answered_through": turns[-1]["answered_at"] if turns else None,
+        "model": model, "prompt_version": version, "written_at": D.now(),
+    }, upsert=True)
+    return None
+
+
+async def ask(question: str, category_id: str | None) -> dict | None:
+    """The same question answered twice, from the people's summaries and from the category stories, each
+    alongside every category's name and product types. A side with no notes in scope is None; None when neither has any."""
+    q = {"category_id": category_id} if category_id else {}
+    sums = await D.db.summaries.find(q).sort([("category_id", 1), ("rep_id", 1)]).to_list()
+    stories = await D.db.stories.find(q).to_list()
+    if not sums and not stories:
+        return None
+    names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
+    cats = await D.db.categories.find({}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
+    system, _ = await interview_prompt("ask")
+    model = (await settings.load())["model.summary"]
+
+    def knowledge(notes: dict[str, list[str]]) -> str:
+        # ponytail: every note goes in one message; pick the relevant ones first once there are hundreds.
+        return "\n\n---\n\n".join("\n".join(
+            [f"Category: {c['name']}", f"Product types: {', '.join(c.get('subcategories') or []) or '(none listed)'}"]
+            + notes.get(c["_id"], [])) for c in cats)
+
+    async def answer(notes: dict[str, list[str]]) -> str:
+        return await ai.write(system, f"Knowledge:\n\n{knowledge(notes)}\n\n---\n\nQuestion: {question}", model=model)
+
+    by_sum: dict[str, list[str]] = {}
+    for x in sums:
+        by_sum.setdefault(x["category_id"], []).append(f"Summary by {names.get(x['rep_id'], 'Removed person')}:\n{x['text']}")
+    by_story = {x["_id"]: [f"Category story:\n{x['text']}"] for x in stories}
+    a, b = await asyncio.gather(answer(by_sum) if sums else asyncio.sleep(0), answer(by_story) if stories else asyncio.sleep(0))
+    return {"summaries": a, "stories": b}
 
 
 # ── Export ───────────────────────────────────────────────────

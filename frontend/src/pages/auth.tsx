@@ -2,7 +2,7 @@ import { ArrowRightIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
-import { Logo } from "@/components/logo"
+import { Logo, PoweredBy } from "@/components/logo"
 import { Button } from "@/components/ui/button"
 import {
   Field,
@@ -46,6 +46,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       {children}
+      <PoweredBy className="mt-12" />
     </main>
   )
 }
