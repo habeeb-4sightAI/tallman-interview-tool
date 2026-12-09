@@ -22,3 +22,14 @@ export function PoweredBy({ className }: { className?: string }) {
     </div>
   )
 }
+
+/** Pinned to the bottom of every screen; pages end above it (h-page / min-h-page in index.css). */
+export function SiteFooter() {
+  return (
+    <footer className="sticky bottom-0 z-40 h-(--footer-space) shrink-0 border-t bg-background/85 pb-[env(safe-area-inset-bottom)] backdrop-blur-md">
+      <div className="flex h-full items-center justify-center">
+        <PoweredBy />
+      </div>
+    </footer>
+  )
+}

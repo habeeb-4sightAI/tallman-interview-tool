@@ -151,3 +151,15 @@
     transition-duration: 1ms !important;
   }
 }
+
+/* The pinned "Powered by" footer (SiteFooter): every page is one screen minus it, so nothing sits underneath. */
+:root {
+    --footer-h: 2.5rem;
+    --footer-space: calc(var(--footer-h) + env(safe-area-inset-bottom));
+}
+@utility min-h-page {
+    min-height: calc(100dvh - var(--footer-space));
+}
+@utility h-page {
+    height: calc(100dvh - var(--footer-space));
+}
