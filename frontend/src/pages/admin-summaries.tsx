@@ -1011,12 +1011,6 @@ function PersonAnswers({
               ` · summary written ${shortDate(person.summary.written_at)}`}
           </span>
         </div>
-        <Link
-          to={`/admin/rep/${encodeURIComponent(person.rep_id)}`}
-          className="text-sm underline underline-offset-4 hover:text-muted-foreground"
-        >
-          Whole transcript
-        </Link>
         <Button
           variant="ghost"
           className={cn("h-10 rounded-full px-3.5", PRESS)}
