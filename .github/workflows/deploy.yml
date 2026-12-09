@@ -1,0 +1,141 @@
+# Every pull request: run the checks. Every push to main: run the checks, then deploy to the server.
+#
+# The server is the CoreAstrum VM (also running other apps: this only touches ~/tallman and the
+# user service "tallman"). One-time setup: a deploy key in the server's ~/.ssh/authorized_keys and
+# two repository secrets, VM_SSH_KEY (that key's private half) and VM_USER (the login on the server).
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-and-deploy-${{ github.ref }}
+  # A newer push to a pull request replaces the older run; deploys always finish, one at a time.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  SITE: https://tallmaninterview.4sightai.com
+  HOST: tallmaninterview.4sightai.com
+  # The server's SSH host key (public), so a deploy never talks to another machine.
+  KNOWN_HOST: tallmaninterview.4sightai.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJcA2wovjaxMcW2yF97gs79O/sQFc7fxAO32BhhX9pdP
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      # test_flow.py always uses a throwaway database on local MongoDB, never Atlas.
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Backend checks (interview loop and admin API; no AI calls)
+        working-directory: backend
+        run: uv run --frozen python test_flow.py
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Frontend install, typecheck, lint and build
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc -p tsconfig.app.json --noEmit
+          pnpm exec eslint src
+          pnpm build
+
+      # The deploy job ships exactly the build that passed.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ env.SITE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: SSH key and the server's host key
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOST" > ~/.ssh/known_hosts
+
+      - name: Copy the code to the server
+        env:
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          SSH="ssh -i $HOME/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes"
+          # .env (the server's secrets) and .venv (its installed packages) stay as they are.
+          rsync -az --delete -e "$SSH" --exclude .venv --exclude __pycache__ --exclude '*.pyc' --exclude .env \
+            backend/ "$VM_USER@$HOST:tallman/backend/"
+          rsync -az --delete -e "$SSH" frontend/dist/ "$VM_USER@$HOST:tallman/frontend/dist/"
+
+      - name: Install packages and restart the app
+        env:
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes "$VM_USER@$HOST" 'bash -s' <<'EOF'
+          set -eu
+          cd ~/tallman/backend
+          # The server's IPv6 is unreliable, so downloads can time out: try a few times, and only
+          # restart once the packages match uv.lock (the running app keeps the old code until then).
+          ok=
+          for i in 1 2 3; do
+            if UV_HTTP_TIMEOUT=120 ~/.local/bin/uv sync --frozen --no-dev; then ok=1; break; fi
+            echo "uv sync failed (try $i), retrying"; sleep 10
+          done
+          [ -n "$ok" ] || { echo "Could not install the packages; the old version keeps running."; exit 1; }
+          systemctl --user restart tallman
+          sleep 4
+          systemctl --user is-active tallman
+          EOF
+
+      - name: Check the live site
+        run: |
+          code=
+          for i in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$SITE/api/me") || true
+            [ "$code" = 401 ] && break
+            sleep 3
+          done
+          [ "$code" = 401 ] || { echo "The API answered $code instead of 401 (sign-in required)."; exit 1; }
+          want=$(grep -o 'assets/index-[^"]*\.js' frontend/dist/index.html)
+          got=$(curl -s "$SITE/" | grep -o 'assets/index-[^"]*\.js')
+          [ "$want" = "$got" ] || { echo "The site serves $got, expected $want."; exit 1; }
+          echo "Live at $SITE with $got"
