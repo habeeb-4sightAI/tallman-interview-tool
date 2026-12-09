@@ -14,7 +14,7 @@ import {
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { Link, useSearchParams } from "react-router"
 
 import { Badge } from "@/components/ui/badge"
@@ -29,6 +29,7 @@ import {
   type AskAnswer,
   type CategorySummaries,
   type Overview,
+  type RepDetail,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import {
@@ -37,6 +38,7 @@ import {
   plural,
   rise,
   shortDate,
+  TurnView,
   useLoad,
 } from "@/pages/admin"
 
@@ -397,11 +399,13 @@ function Fold({ label, children }: { label: string; children: ReactNode }) {
 export function AdminSummaries() {
   const [params, setParams] = useSearchParams()
   const c = params.get("c") ?? ""
+  const who = params.get("p") ?? ""
   const [o] = useLoad<Overview>("/admin/overview")
   const [data, reload] = useLoad<CategorySummaries>(
     c ? `/admin/summaries/${encodeURIComponent(c)}` : null
   )
   const view = data?.id === c ? data : null
+  const person = view?.people.find((x) => x.rep_id === who)
 
   return (
     <main>
@@ -430,11 +434,27 @@ export function AdminSummaries() {
         />
         {view && (
           <div className="flex flex-wrap gap-1.5">
-            <Tag>
-              {view.people.length
-                ? `${people(view.people.length)} answered`
-                : "Nobody answered yet"}
-            </Tag>
+            {view.people.length ? (
+              <Select
+                value={person ? who : ""}
+                onValueChange={(v) => setParams(v ? { c, p: v } : { c })}
+                aria-label="Person"
+                size="sm"
+                className="w-auto min-w-48"
+                options={[
+                  {
+                    value: "",
+                    label: `${people(view.people.length)} answered`,
+                  },
+                  ...view.people.map((x) => ({
+                    value: x.rep_id,
+                    label: `${x.name} · ${plural(x.answers, "answer")}`,
+                  })),
+                ]}
+              />
+            ) : (
+              <Tag>Nobody answered yet</Tag>
+            )}
             <Tag>{summaries(view.people.filter((p) => p.summary).length)}</Tag>
             <Tag>{view.story ? "Story written" : "No story yet"}</Tag>
           </div>
@@ -449,9 +469,21 @@ export function AdminSummaries() {
       {c && !view && <Spinner className="mt-10 text-muted-foreground" />}
       {view && (
         <>
+          {person && (
+            <PersonAnswers
+              key={person.rep_id}
+              view={view}
+              person={person}
+              onClose={() => setParams({ c })}
+            />
+          )}
           <StoryCard key={`story-${view.id}`} view={view} onChange={reload} />
           <AskCard key={`ask-${view.id}`} view={view} />
-          <PeopleSection view={view} onChange={reload} />
+          <PeopleSection
+            key={`people-${view.id}`}
+            view={view}
+            onChange={reload}
+          />
         </>
       )}
       {!c && <AskCard view={null} />}
@@ -479,6 +511,16 @@ function StoryCard({
   const [draft, setDraft] = useState(view.research)
   const [saving, setSaving] = useState(false)
   const [writing, setWriting] = useState(false)
+  const box = useRef<HTMLTextAreaElement>(null)
+  // Grow the box to its whole text. CSS field-sizing does this in Chrome only; elsewhere the box
+  // stayed five lines tall and the notes looked cut off.
+  const fit = () => {
+    const el = box.current
+    if (!el || !el.offsetParent) return // folded away: measured again on open
+    el.style.height = "auto"
+    el.style.height = `${el.scrollHeight + 2}px`
+  }
+  useLayoutEffect(fit, [draft])
   const dirty = draft.trim() !== view.research
   const tooLong = draft.length > MAX_RESEARCH
   const canWrite = view.people.length > 0 || !!view.research
@@ -580,6 +622,7 @@ function StoryCard({
       <details
         className="group rounded-2xl bg-muted/60 px-4 py-3"
         open={!view.research || dirty}
+        onToggle={fit}
       >
         <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium select-none [&::-webkit-details-marker]:hidden">
           <ChevronDownIcon className="size-4 -rotate-90 text-muted-foreground transition-transform duration-150 group-open:rotate-0" />
@@ -596,12 +639,13 @@ function StoryCard({
           customers talk from the answers.
         </p>
         <Textarea
+          ref={box}
           aria-label="Research notes"
           placeholder="Product names, ratings, how they’re used, and which lookalike products belong to other categories."
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           aria-invalid={tooLong || undefined}
-          className="mt-3 min-h-32 rounded-xl bg-background"
+          className="mt-3 field-sizing-fixed min-h-32 resize-y overflow-hidden rounded-xl bg-background"
         />
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button
@@ -824,7 +868,7 @@ function PeopleSection({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <SectionTitle
           title="Each person’s summary"
-          note="One per person, from everything they said in this category."
+          note="One per person, from everything they said in this category. Pick a person at the top to see every answer they gave."
         />
         {view.people.length > 0 && (
           <div className="flex flex-wrap items-center gap-2">
@@ -929,5 +973,83 @@ function PeopleSection({
         })}
       </div>
     </section>
+  )
+}
+
+/** One person in this category: their summary in full, then every question and answer, in order. */
+function PersonAnswers({
+  view,
+  person,
+  onClose,
+}: {
+  view: CategorySummaries
+  person: CategorySummaries["people"][number]
+  onClose: () => void
+}) {
+  const [rep] = useLoad<RepDetail>(
+    `/admin/reps/${encodeURIComponent(person.rep_id)}`
+  )
+  const turns = (rep?.sessions ?? [])
+    .filter((s) => s.category_id === view.id)
+    .flatMap((s) => s.turns)
+    .sort((a, b) => a.answered_at.localeCompare(b.answered_at))
+  const voice = turns.reduce((n, t) => n + t.audio_ids.length, 0)
+  return (
+    <Card className={cn(CARD, "mt-8 animate-rise gap-6 px-6 py-6 sm:px-8")}>
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="flex size-10 items-center justify-center rounded-full bg-muted text-sm font-medium">
+          {person.name.slice(0, 1).toUpperCase()}
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-[17px] font-medium tracking-tight">
+            {person.name} in {view.name}
+          </h3>
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {plural(person.answers, "answer")}
+            {voice > 0 && ` · ${plural(voice, "voice note")}`}
+            {person.summary &&
+              ` · summary written ${shortDate(person.summary.written_at)}`}
+          </span>
+        </div>
+        <Link
+          to={`/admin/rep/${encodeURIComponent(person.rep_id)}`}
+          className="text-sm underline underline-offset-4 hover:text-muted-foreground"
+        >
+          Whole transcript
+        </Link>
+        <Button
+          variant="ghost"
+          className={cn("h-10 rounded-full px-3.5", PRESS)}
+          onClick={onClose}
+        >
+          Close
+        </Button>
+      </div>
+
+      {person.summary ? (
+        <Fold label="Their summary">
+          <div className="flex flex-col gap-5">
+            {blocks(person.summary.text).map((b, i) => (
+              <BlockView key={i} b={b} />
+            ))}
+          </div>
+        </Fold>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          No summary written yet: Summarize above writes it.
+        </p>
+      )}
+
+      <div className="flex flex-col gap-6 border-t pt-6">
+        <h4 className="text-sm font-medium">What they said</h4>
+        {!rep ? (
+          <Spinner className="text-muted-foreground" />
+        ) : turns.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No answers found.</p>
+        ) : (
+          turns.map((t) => <TurnView key={t.id} t={t} />)
+        )}
+      </div>
+    </Card>
   )
 }

@@ -108,6 +108,8 @@ export type Turn = {
   input_mode: "typed" | "voice" | "mixed" | null
   stt_text: string | null
   audio_ids: string[]
+  /** Each recording's length in ms, in audio_ids order (null when it wasn't measured). */
+  audio_ms?: (number | null)[]
   model: string | null
   answered_at: string
 }
@@ -215,6 +217,8 @@ export type RepDetail = {
   sessions: {
     id: string
     title: string
+    /** null for a general interview section. */
+    category_id: string | null
     revisit: boolean
     status: string
     started_at: string

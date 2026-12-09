@@ -1052,6 +1052,17 @@ with TestClient(app) as c:
     assert c.delete("/api/admin/reps/rep_s").json()["ok"] and not tdb.summaries.count_documents({"rep_id": "rep_s"})
     assert not tdb.stories.count_documents({})
 
+    # Transcripts carry each recording's length (browser WebM files don't say it) and each sitting's category.
+    from gridfs import GridFSBucket as _Bucket
+    rec = _Bucket(tdb, bucket_name="audio").upload_from_stream("v.webm", b"x", metadata={"rep_id": "rep_o", "duration_ms": 196809})
+    tdb.sessions.insert_one({"_id": "sess_len", "rep_id": "rep_o", "part": "B", "category_id": "cat_001", "section": "C",
+                             "status": "in_progress", "revisit": False, "pending": None, "started_at": datetime.now(UTC)})
+    tdb.turns.insert_one({**base, "_id": "turn_len", "client_msg_id": "m_len", "rep_id": "rep_o", "session_id": "sess_len",
+                          "category_id": "cat_001", "audio_ids": [str(rec), "not-an-id"], "input_mode": "voice"})
+    sess = next(x for x in c.get("/api/admin/reps/rep_o").json()["sessions"] if x["id"] == "sess_len")
+    assert sess["category_id"] == "cat_001" and sess["turns"][0]["audio_ms"] == [196809, None], sess["turns"][0]
+    assert all("audio_ms" in t for x in c.get("/api/admin/reps/rep_o").json()["sessions"] for t in x["turns"])
+
     # A restart undoes nothing.
     assert put({"say.repeat": "Sure thing."}).json()["ok"]
     assert c.put(PR, json={"text": "Restart test."}).json()["version"] == 6

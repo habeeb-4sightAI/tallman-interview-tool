@@ -8,6 +8,8 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 
+from bson import ObjectId
+
 from . import ai, invites, settings
 from . import db as D
 from .interview import _asked_sections, cats_of, part_a_sections, section_of
@@ -302,8 +304,20 @@ async def remove_category(category_id: str) -> dict | None:
     return out
 
 
-def _turn_out(t: dict) -> dict:
-    return {k: v for k, v in t.items() if k != "client_msg_id"} | {"id": t["_id"]}
+def _turn_out(t: dict, lengths: dict[str, int | None] | None = None) -> dict:
+    """A turn for the admin, with each recording's length in ms (audio_ms, in audio_ids order)."""
+    out = {k: v for k, v in t.items() if k != "client_msg_id"} | {"id": t["_id"]}
+    return out | {"audio_ms": [(lengths or {}).get(a) for a in t.get("audio_ids") or []]}
+
+
+async def _audio_lengths(turns: list[dict]) -> dict[str, int | None]:
+    """Recording lengths by audio id, as the page measured them when it uploaded them. Browser WebM
+    files don't carry their own length, so the player can't read it from the file."""
+    ids = [ObjectId(a) for t in turns for a in t.get("audio_ids") or [] if ObjectId.is_valid(a)]
+    if not ids:
+        return {}
+    return {str(f["_id"]): (f.get("metadata") or {}).get("duration_ms")
+            async for f in D.db["audio.files"].find({"_id": {"$in": ids}}, {"metadata.duration_ms": 1})}
 
 
 async def rep_detail(rep_id: str) -> dict | None:
@@ -315,6 +329,7 @@ async def rep_detail(rep_id: str) -> dict | None:
     confs = await D.db.confirmations.find({"rep_id": rep_id}).to_list()
     cat_name = {c["_id"]: c["name"] for c in await D.db.categories.find().to_list()}
     sec_title = {x["id"]: x["title"] for x in await part_a_sections()}
+    lengths = await _audio_lengths(turns)
     return {
         "name": rep["name"],
         "role": rep.get("role"),
@@ -328,7 +343,8 @@ async def rep_detail(rep_id: str) -> dict | None:
                 "revisit": s.get("revisit", False),
                 "status": s["status"],
                 "started_at": s["started_at"],
-                "turns": [_turn_out(t) for t in turns if t["session_id"] == s["_id"]],
+                "category_id": s["category_id"],
+                "turns": [_turn_out(t, lengths) for t in turns if t["session_id"] == s["_id"]],
                 "confirmations": [{"id": c["_id"], "rep_edit": c["rep_edit"], "confirmed_at": c["confirmed_at"]}
                                   for c in confs if c["session_id"] == s["_id"]],
             }
@@ -353,8 +369,9 @@ async def compare(question_id: str, category_id: str | None) -> list[dict]:
         q["category_id"] = None
     turns = await D.db.turns.find(q).sort("answered_at", 1).to_list()
     reps = await D.db.reps.find({}, {"name": 1}).to_list()
+    lengths = await _audio_lengths(turns)
     return [
-        {"name": r["name"], "turns": [_turn_out(t) for t in turns if t["rep_id"] == r["_id"]]}
+        {"name": r["name"], "turns": [_turn_out(t, lengths) for t in turns if t["rep_id"] == r["_id"]]}
         for r in reps if any(t["rep_id"] == r["_id"] for t in turns)
     ]
 
