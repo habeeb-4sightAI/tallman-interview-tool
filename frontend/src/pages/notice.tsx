@@ -1,4 +1,4 @@
-import { Logo } from "@/components/logo"
+import { Logo, PoweredBy } from "@/components/logo"
 
 export function Notice({ title, body }: { title: string; body: string }) {
   return (
@@ -21,6 +21,7 @@ export function Notice({ title, body }: { title: string; body: string }) {
       >
         {body}
       </p>
+      <PoweredBy className="mt-12" />
     </main>
   )
 }

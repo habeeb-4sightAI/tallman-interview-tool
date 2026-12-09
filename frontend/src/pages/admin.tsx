@@ -28,7 +28,7 @@ import {
   useSearchParams,
 } from "react-router"
 
-import { Logo } from "@/components/logo"
+import { Logo, PoweredBy } from "@/components/logo"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -191,6 +191,7 @@ export function AdminShell() {
       </header>
       <div className="mx-auto max-w-6xl px-5 pt-8 pb-24 sm:px-8 sm:pt-10">
         <Outlet />
+        <PoweredBy className="mt-16 justify-center" />
       </div>
     </div>
   )
@@ -239,6 +240,7 @@ function SignIn({ onIn }: { onIn: () => void }) {
           </Button>
         </FieldGroup>
       </form>
+      <PoweredBy className="mt-12" />
     </main>
   )
 }

@@ -9,7 +9,7 @@ import {
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
 
-import { Logo } from "@/components/logo"
+import { Logo, PoweredBy } from "@/components/logo"
 import { AnimatedCounter } from "@/components/ui/animated-counter"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
@@ -143,6 +143,7 @@ export function HomePage() {
             <HowItWorks open={home.first_visit} />
           </aside>
         </div>
+        <PoweredBy className="mt-16 justify-center" />
       </main>
     </div>
   )
