@@ -1,11 +1,11 @@
 import {
   ArrowRightIcon,
+  PencilIcon,
   BanIcon,
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
-  HashIcon,
   KeyRoundIcon,
   MessageSquareQuoteIcon,
   SparklesIcon,
@@ -14,7 +14,14 @@ import {
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { Link, useSearchParams } from "react-router"
 
 import { Badge } from "@/components/ui/badge"
@@ -100,6 +107,195 @@ const tags = (text: string) =>
     .map((k) => k.trim().replace(/\.$/, ""))
     .filter(Boolean)
 
+// ── Where a line came from ────────────────────────────────────
+
+const TAG = /\s*\[(said|workbook|web|notes|inferred)\]\s*$/i
+
+/** A story line's parts without its trailing source tag, and the tag. */
+function untag(item: string[]): { parts: string[]; tag?: string } {
+  const last = item[item.length - 1] ?? ""
+  const m = TAG.exec(last)
+  if (!m) return { parts: item }
+  const rest = last.slice(0, m.index).trim()
+  return {
+    parts: [...item.slice(0, -1), ...(rest ? [rest] : [])],
+    tag: m[1].toLowerCase(),
+  }
+}
+
+/** The category's research notes, so a [workbook] or [web] label can quote the line it came from. */
+const ResearchNotes = createContext("")
+
+/** Where in the research notes these words appear: up to two short snippets. */
+function quoteFrom(research: string, terms: string): string[] {
+  const words = tags(terms)
+    .map((t) => t.toLowerCase())
+    .filter((t) => t.length > 2)
+  const out: string[] = []
+  for (const line of research.split("\n")) {
+    const low = line.toLowerCase()
+    const at = words.map((w) => low.indexOf(w)).find((i) => i >= 0)
+    if (at === undefined) continue
+    const from = Math.max(0, at - 70)
+    const to = Math.min(line.length, at + 110)
+    out.push(
+      `${from ? "…" : ""}${line.slice(from, to).replace(/^-\s*/, "").trim()}${to < line.length ? "…" : ""}`
+    )
+    if (out.length === 2) break
+  }
+  return out
+}
+
+const SOURCES: Record<string, { label: string; about: string; tone: string }> =
+  {
+    said: {
+      label: "said",
+      about: "A team member said this in the interview.",
+      tone: "bg-emerald-500/12 text-emerald-800 dark:text-emerald-300",
+    },
+    workbook: {
+      label: "workbook",
+      about:
+        "From Tallman’s own product data: the workbook’s product types and catalog products.",
+      tone: "bg-muted text-foreground",
+    },
+    web: {
+      label: "web",
+      about: "From public web pages. Not yet checked by Tallman.",
+      tone: "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+    },
+    notes: {
+      label: "notes",
+      about: "From the research notes typed in for this category.",
+      tone: "bg-muted text-foreground",
+    },
+    inferred: {
+      label: "AI",
+      about: "Written by the AI from the answers and notes. Nobody said this.",
+      tone: "bg-violet-500/12 text-violet-800 dark:text-violet-300",
+    },
+  }
+
+/** A line's source as a small label; hover or focus shows what it means and, from the notes, where. */
+function Source({ tag, terms }: { tag?: string; terms: string }) {
+  const research = useContext(ResearchNotes)
+  const src = tag ? SOURCES[tag] : undefined
+  if (!src) return null
+  const quotes =
+    tag === "workbook" || tag === "web" || tag === "notes"
+      ? quoteFrom(research, terms)
+      : []
+  return (
+    <span
+      tabIndex={0}
+      className="group/src relative ml-1.5 inline-flex align-middle outline-none"
+    >
+      <span
+        className={cn(
+          "cursor-help rounded-full px-1.5 py-0.5 text-[11px] leading-none font-medium",
+          src.tone
+        )}
+      >
+        {src.label}
+      </span>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-2 hidden w-72 -translate-x-1/2 rounded-xl bg-foreground px-3 py-2.5 text-left text-xs leading-snug font-normal text-background shadow-lg group-hover/src:block group-focus/src:block"
+      >
+        {src.about}
+        {quotes.map((q, i) => (
+          <span key={i} className="mt-1.5 block opacity-80">
+            “{q}”
+          </span>
+        ))}
+        {(tag === "workbook" || tag === "web") && quotes.length === 0 && (
+          <span className="mt-1.5 block opacity-80">
+            The exact words weren’t found in the research notes.
+          </span>
+        )}
+      </span>
+    </span>
+  )
+}
+
+/** Correct an AI text by hand: the whole text in a box that fits it, then Save or Cancel. */
+function EditText({
+  initial,
+  what,
+  onSave,
+  onCancel,
+}: {
+  initial: string
+  what: string
+  onSave: (text: string) => Promise<void>
+  onCancel: () => void
+}) {
+  const [text, setText] = useState(initial)
+  const [saving, setSaving] = useState(false)
+  const box = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el) return
+    el.style.height = "auto"
+    el.style.height = `${el.scrollHeight + 2}px`
+  }, [text])
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-sm text-muted-foreground">
+        Edit the {what}. Keep the section names and the “- term | note” lines so
+        it still shows in sections. Writing it again later replaces your edit.
+      </p>
+      <Textarea
+        ref={box}
+        aria-label={`Edit the ${what}`}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        className="field-sizing-fixed min-h-40 resize-y overflow-hidden rounded-xl bg-background font-mono text-[13px] leading-relaxed md:text-[13px]"
+      />
+      <div className="flex gap-2">
+        <Button
+          className={cn("h-10 rounded-full px-4", PRESS)}
+          disabled={saving || !text.trim() || text.trim() === initial.trim()}
+          onClick={async () => {
+            setSaving(true)
+            try {
+              await onSave(text)
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          {saving && <Spinner data-icon="inline-start" />}
+          Save
+        </Button>
+        <Button
+          variant="ghost"
+          className={cn("h-10 rounded-full px-4", PRESS)}
+          disabled={saving}
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/** The story's section names, as the screen shows them: plainer about what each holds and where it comes from. */
+const HEADINGS: [RegExp, string][] = [
+  [
+    /^key and heavy-duty terms$/i,
+    "Key terms, and where they match Tallman’s workbook",
+  ],
+  [/^how requests sound$/i, "Example customer requests (written by the AI)"],
+  [
+    /^when it.?s not this category$/i,
+    "Not this category: similar names filed elsewhere",
+  ],
+]
+const heading = (label: string) =>
+  HEADINGS.find(([re]) => re.test(label.trim()))?.[1] ?? label
+
 const unquote = (s: string) => s.replace(/^["“]|["”]$/g, "")
 
 // ── Pieces ────────────────────────────────────────────────────
@@ -150,29 +346,27 @@ const Prose = ({ children }: { children: ReactNode }) => (
 )
 
 /** One block, drawn by what it is: names, terms, requests, lookalikes, keywords, or plain text. */
-function BlockView({ b }: { b: Block }) {
+function BlockView({ b, full = false }: { b: Block; full?: boolean }) {
   const label = b.label.toLowerCase()
   const n = b.items.length
+  const items = b.items.map(untag)
 
   if (label.startsWith("keyword"))
     return (
-      <section className="flex flex-col gap-3">
-        <BlockTitle icon={HashIcon} count={tags(b.text).length}>
-          Keywords
-        </BlockTitle>
+      <Fold label={`Keywords (${tags(b.text).length})`}>
         <div className="flex flex-wrap gap-1.5">
           {tags(b.text).map((k) => (
             <Tag key={k}>{k}</Tag>
           ))}
         </div>
-      </section>
+      </Fold>
     )
 
   // Plain "- " lines without "|" parts (older summaries): a simple list.
   if (n && b.items.every((it) => it.length === 1))
     return (
       <section className="flex flex-col gap-2">
-        <BlockTitle icon={BookOpenIcon}>{b.label}</BlockTitle>
+        <BlockTitle icon={BookOpenIcon}>{heading(b.label)}</BlockTitle>
         {b.text && <Prose>{b.text}</Prose>}
         <ul className="flex max-w-[75ch] list-disc flex-col gap-1.5 pl-5 text-[15px] leading-relaxed text-pretty marker:text-faint">
           {b.items.map(([line], i) => (
@@ -186,7 +380,7 @@ function BlockView({ b }: { b: Block }) {
     return (
       <section className="flex flex-col gap-3">
         <BlockTitle icon={TagsIcon} count={n}>
-          {b.label}
+          {heading(b.label)}
         </BlockTitle>
         {b.text && (
           <p className="max-w-[75ch] text-sm text-pretty text-muted-foreground">
@@ -194,7 +388,7 @@ function BlockView({ b }: { b: Block }) {
           </p>
         )}
         <div className="grid gap-2 sm:grid-cols-2">
-          {b.items.map(([name, ...note], i) => (
+          {items.map(({ parts: [name, ...note], tag }, i) => (
             <div key={i} className="rounded-2xl bg-muted/70 px-4 py-3">
               <div className="flex flex-wrap gap-1.5">
                 {tags(name).map((t) => (
@@ -203,9 +397,10 @@ function BlockView({ b }: { b: Block }) {
                   </Tag>
                 ))}
               </div>
-              {note.length > 0 && (
+              {(note.length > 0 || tag) && (
                 <p className="mt-2 text-sm text-pretty text-muted-foreground">
                   {note.join(" · ")}
+                  <Source tag={tag} terms={name} />
                 </p>
               )}
             </div>
@@ -218,7 +413,7 @@ function BlockView({ b }: { b: Block }) {
     return (
       <section className="flex flex-col gap-3">
         <BlockTitle icon={MessageSquareQuoteIcon} count={n}>
-          {b.label}
+          {heading(b.label)}
         </BlockTitle>
         {b.text && (
           <p className="max-w-[75ch] text-sm text-pretty text-muted-foreground">
@@ -226,15 +421,18 @@ function BlockView({ b }: { b: Block }) {
           </p>
         )}
         <div className="grid gap-2 sm:grid-cols-2">
-          {b.items.map(([said, ...to], i) => (
+          {items.map(({ parts: [said, ...to], tag }, i) => (
             <div key={i} className="flex flex-col gap-2">
               <p className="self-start rounded-2xl rounded-bl-md bg-muted px-4 py-2.5 text-[15px] text-pretty">
                 “{unquote(said)}”
               </p>
-              {to.length > 0 && (
+              {(to.length > 0 || tag) && (
                 <p className="flex items-start gap-1.5 pl-2 text-sm text-muted-foreground">
                   <ArrowRightIcon className="mt-0.5 size-3.5 shrink-0" />
-                  <span className="text-pretty">{to.join(" · ")}</span>
+                  <span className="text-pretty">
+                    {to.join(" · ")}
+                    <Source tag={tag} terms={to.join(", ")} />
+                  </span>
                 </p>
               )}
             </div>
@@ -247,7 +445,7 @@ function BlockView({ b }: { b: Block }) {
     return (
       <section className="flex flex-col gap-3">
         <BlockTitle icon={BanIcon} count={n}>
-          {b.label}
+          {heading(b.label)}
         </BlockTitle>
         {b.text && (
           <p className="max-w-[75ch] text-sm text-pretty text-muted-foreground">
@@ -255,7 +453,7 @@ function BlockView({ b }: { b: Block }) {
           </p>
         )}
         <div className="flex flex-col divide-y rounded-2xl border">
-          {b.items.map(([what, where, ...why], i) => (
+          {items.map(({ parts: [what, where, ...why], tag }, i) => (
             <div
               key={i}
               className="grid gap-x-4 gap-y-1 px-4 py-3 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,0.9fr)_minmax(0,1fr)] sm:items-center"
@@ -271,6 +469,7 @@ function BlockView({ b }: { b: Block }) {
               )}
               <span className="text-sm text-pretty text-muted-foreground">
                 {why.join(" · ")}
+                <Source tag={tag} terms={what} />
               </span>
             </div>
           ))}
@@ -285,7 +484,7 @@ function BlockView({ b }: { b: Block }) {
           icon={label.includes("term") ? KeyRoundIcon : TagsIcon}
           count={n}
         >
-          {b.label}
+          {heading(b.label)}
         </BlockTitle>
         {b.text && (
           <p className="max-w-[75ch] text-sm text-pretty text-muted-foreground">
@@ -293,7 +492,7 @@ function BlockView({ b }: { b: Block }) {
           </p>
         )}
         <dl className="flex flex-col divide-y rounded-2xl border">
-          {b.items.map(([term, ...note], i) => (
+          {items.map(({ parts: [term, ...note], tag }, i) => (
             <div
               key={i}
               className="grid gap-x-4 gap-y-1 px-4 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]"
@@ -305,6 +504,7 @@ function BlockView({ b }: { b: Block }) {
               </dt>
               <dd className="text-sm text-pretty text-muted-foreground">
                 {note.join(" · ")}
+                <Source tag={tag} terms={term} />
               </dd>
             </div>
           ))}
@@ -318,10 +518,10 @@ function BlockView({ b }: { b: Block }) {
         <BlockTitle
           icon={label.includes("what it does") ? WrenchIcon : BookOpenIcon}
         >
-          {b.label}
+          {heading(b.label)}
         </BlockTitle>
       )}
-      <Lead text={b.text} />
+      {full ? <Prose>{b.text}</Prose> : <Lead text={b.text} />}
     </section>
   )
 }
@@ -378,9 +578,17 @@ function picked(text: string | null) {
   }
 }
 
-function Fold({ label, children }: { label: string; children: ReactNode }) {
+function Fold({
+  label,
+  children,
+  open = false,
+}: {
+  label: string
+  children: ReactNode
+  open?: boolean
+}) {
   return (
-    <details className="group">
+    <details className="group" open={open}>
       <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
         <ChevronDownIcon className="size-4 -rotate-90 transition-transform duration-150 group-open:rotate-0" />
         {label}
@@ -469,21 +677,24 @@ export function AdminSummaries() {
       {c && !view && <Spinner className="mt-10 text-muted-foreground" />}
       {view && (
         <>
-          {person && (
-            <PersonAnswers
+          {/* The people first (one person, or everyone's summaries), then the story, then the test. */}
+          {person ? (
+            <PersonSummary
               key={person.rep_id}
               view={view}
               person={person}
               onClose={() => setParams({ c })}
+              onChange={reload}
+            />
+          ) : (
+            <PeopleSection
+              key={`people-${view.id}`}
+              view={view}
+              onChange={reload}
             />
           )}
           <StoryCard key={`story-${view.id}`} view={view} onChange={reload} />
           <AskCard key={`ask-${view.id}`} view={view} />
-          <PeopleSection
-            key={`people-${view.id}`}
-            view={view}
-            onChange={reload}
-          />
         </>
       )}
       {!c && <AskCard view={null} />}
@@ -542,7 +753,13 @@ function StoryCard({
     }
   }
 
+  const [editing, setEditing] = useState(false)
   const write = async () => {
+    if (
+      view.story?.edited_at &&
+      !window.confirm("Writing the story again replaces your edits. Go ahead?")
+    )
+      return
     setWriting(true)
     try {
       await api(`/admin/stories/${encodeURIComponent(view.id)}`, { json: {} })
@@ -571,7 +788,9 @@ function StoryCard({
                   view.research && "the research notes",
                 ]
                   .filter(Boolean)
-                  .join(" and ")}.`
+                  .join(
+                    " and "
+                  )}.${view.story.edited_at ? ` Edited by hand ${shortDate(view.story.edited_at)}.` : ""}`
               : "What it does, what customers call it, key terms, how requests sound, and what it’s not."
           }
         />
@@ -579,15 +798,25 @@ function StoryCard({
           {view.story?.stale && (
             <Badge variant="secondary">New answers or notes since</Badge>
           )}
-          {view.story && (
-            <Button
-              variant="ghost"
-              className={cn("h-10 rounded-full px-3.5", PRESS)}
-              onClick={() => copy(view.story!.text)}
-            >
-              <CopyIcon data-icon="inline-start" />
-              Copy
-            </Button>
+          {view.story && !editing && (
+            <>
+              <Button
+                variant="ghost"
+                className={cn("h-10 rounded-full px-3.5", PRESS)}
+                onClick={() => setEditing(true)}
+              >
+                <PencilIcon data-icon="inline-start" />
+                Edit
+              </Button>
+              <Button
+                variant="ghost"
+                className={cn("h-10 rounded-full px-3.5", PRESS)}
+                onClick={() => copy(view.story!.text)}
+              >
+                <CopyIcon data-icon="inline-start" />
+                Copy
+              </Button>
+            </>
           )}
           <Button
             className={cn("h-10 rounded-full px-4", PRESS)}
@@ -604,12 +833,33 @@ function StoryCard({
         </div>
       </div>
 
-      {view.story ? (
+      {view.story && editing ? (
+        <EditText
+          initial={view.story.text}
+          what="story"
+          onCancel={() => setEditing(false)}
+          onSave={async (text) => {
+            try {
+              await api(`/admin/stories/${encodeURIComponent(view.id)}`, {
+                method: "PUT",
+                json: { text },
+              })
+              toast.success("Story saved.")
+              setEditing(false)
+              onChange()
+            } catch (e) {
+              toast.error(errorText(e, "Couldn’t save. Try again."))
+            }
+          }}
+        />
+      ) : view.story ? (
         <>
           <Counts bs={bs} />
-          {bs.map((b, i) => (
-            <BlockView key={i} b={b} />
-          ))}
+          <ResearchNotes.Provider value={view.research}>
+            {bs.map((b, i) => (
+              <BlockView key={i} b={b} />
+            ))}
+          </ResearchNotes.Provider>
         </>
       ) : (
         <p className="text-sm text-muted-foreground">
@@ -846,6 +1096,17 @@ function PeopleSection({
   const written = view.people.filter((p) => p.summary)
 
   const summarize = async () => {
+    // The ones about to be rewritten: all of them ("Write all again"), or the missing and out-of-date ones.
+    const edited = view.people.filter(
+      (p) => p.summary?.edited_at && (todo === 0 || p.summary.stale)
+    ).length
+    if (
+      edited &&
+      !window.confirm(
+        `This replaces ${edited === 1 ? "1 summary" : `${edited} summaries`} edited by hand. Go ahead?`
+      )
+    )
+      return
     setWriting(true)
     try {
       const r = await api<{ written: number; failed: number }>(
@@ -917,7 +1178,6 @@ function PeopleSection({
       <div className="mt-5 grid items-start gap-5 md:grid-cols-2">
         {view.people.map((p, i) => {
           const bs = p.summary ? blocks(p.summary.text) : []
-          const kw = bs.find((b) => b.label.toLowerCase().startsWith("keyword"))
           return (
             <Card
               key={p.rep_id}
@@ -945,24 +1205,11 @@ function PeopleSection({
                 )}
               </div>
               {p.summary ? (
-                <>
-                  {kw && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {tags(kw.text).map((k) => (
-                        <Tag key={k}>{k}</Tag>
-                      ))}
-                    </div>
-                  )}
-                  <Fold label="Read the full summary">
-                    <div className="flex flex-col gap-5">
-                      {bs
-                        .filter((b) => b !== kw)
-                        .map((b, j) => (
-                          <BlockView key={j} b={b} />
-                        ))}
-                    </div>
-                  </Fold>
-                </>
+                <div className="flex flex-col gap-5">
+                  {bs.map((b, j) => (
+                    <BlockView key={j} b={b} />
+                  ))}
+                </div>
               ) : (
                 <p className="text-sm text-muted-foreground">
                   Not written yet.
@@ -976,24 +1223,29 @@ function PeopleSection({
   )
 }
 
-/** One person in this category: their summary in full, then every question and answer, in order. */
-function PersonAnswers({
+/** One person in this category: their summary in full, then their own words (unchanged) and keywords, folded. */
+function PersonSummary({
   view,
   person,
   onClose,
+  onChange,
 }: {
   view: CategorySummaries
   person: CategorySummaries["people"][number]
   onClose: () => void
+  onChange: () => void
 }) {
+  const [editing, setEditing] = useState(false)
   const [rep] = useLoad<RepDetail>(
     `/admin/reps/${encodeURIComponent(person.rep_id)}`
   )
   const turns = (rep?.sessions ?? [])
-    .filter((s) => s.category_id === view.id)
-    .flatMap((s) => s.turns)
+    .filter((x) => x.category_id === view.id)
+    .flatMap((x) => x.turns)
     .sort((a, b) => a.answered_at.localeCompare(b.answered_at))
-  const voice = turns.reduce((n, t) => n + t.audio_ids.length, 0)
+  const bs = person.summary ? blocks(person.summary.text) : []
+  const keywords = bs.find((b) => b.label.toLowerCase().startsWith("keyword"))
+  const main = bs.filter((b) => b !== keywords)
   return (
     <Card className={cn(CARD, "mt-8 animate-rise gap-6 px-6 py-6 sm:px-8")}>
       <div className="flex flex-wrap items-center gap-3">
@@ -1006,17 +1258,25 @@ function PersonAnswers({
           </h3>
           <span className="text-xs text-muted-foreground tabular-nums">
             {plural(person.answers, "answer")}
-            {voice > 0 && ` · ${plural(voice, "voice note")}`}
             {person.summary &&
               ` · summary written ${shortDate(person.summary.written_at)}`}
+            {person.summary?.edited_at &&
+              ` · edited by hand ${shortDate(person.summary.edited_at)}`}
           </span>
         </div>
-        <Link
-          to={`/admin/rep/${encodeURIComponent(person.rep_id)}`}
-          className="text-sm underline underline-offset-4 hover:text-muted-foreground"
-        >
-          Whole transcript
-        </Link>
+        {person.summary?.stale && (
+          <Badge variant="secondary">Answered more since</Badge>
+        )}
+        {person.summary && !editing && (
+          <Button
+            variant="ghost"
+            className={cn("h-10 rounded-full px-3.5", PRESS)}
+            onClick={() => setEditing(true)}
+          >
+            <PencilIcon data-icon="inline-start" />
+            Edit
+          </Button>
+        )}
         <Button
           variant="ghost"
           className={cn("h-10 rounded-full px-3.5", PRESS)}
@@ -1026,28 +1286,63 @@ function PersonAnswers({
         </Button>
       </div>
 
-      {person.summary ? (
-        <Fold label="Their summary">
-          <div className="flex flex-col gap-5">
-            {blocks(person.summary.text).map((b, i) => (
-              <BlockView key={i} b={b} />
-            ))}
-          </div>
-        </Fold>
+      {person.summary && editing ? (
+        <EditText
+          initial={person.summary.text}
+          what={`summary for ${person.name}`}
+          onCancel={() => setEditing(false)}
+          onSave={async (text) => {
+            try {
+              await api(
+                `/admin/summaries/${encodeURIComponent(view.id)}/${encodeURIComponent(person.rep_id)}`,
+                { method: "PUT", json: { text } }
+              )
+              toast.success("Summary saved.")
+              setEditing(false)
+              onChange()
+            } catch (e) {
+              toast.error(errorText(e, "Couldn’t save. Try again."))
+            }
+          }}
+        />
+      ) : person.summary ? (
+        <div className="flex flex-col gap-6">
+          {main.map((b, i) => (
+            <BlockView key={i} b={b} full />
+          ))}
+        </div>
       ) : (
         <p className="text-sm text-muted-foreground">
-          No summary written yet: Summarize above writes it.
+          No summary written yet. Summarize, further down, writes it.
         </p>
       )}
 
-      <div className="flex flex-col gap-6 border-t pt-6">
-        <h4 className="text-sm font-medium">What they said</h4>
-        {!rep ? (
-          <Spinner className="text-muted-foreground" />
-        ) : turns.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No answers found.</p>
-        ) : (
-          turns.map((t) => <TurnView key={t.id} t={t} />)
+      <div className="flex flex-col gap-4 border-t pt-5">
+        {/* Exactly what they entered: never changed, so they can check it against the summary. */}
+        <Fold
+          open
+          label={`What they said, word for word${turns.length ? ` (${turns.length})` : ""}`}
+        >
+          {!rep ? (
+            <Spinner className="text-muted-foreground" />
+          ) : turns.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No answers found.</p>
+          ) : (
+            <div className="flex flex-col gap-6">
+              {turns.map((t) => (
+                <TurnView key={t.id} t={t} />
+              ))}
+            </div>
+          )}
+        </Fold>
+        {keywords && (
+          <Fold label={`Keywords (${tags(keywords.text).length})`}>
+            <div className="flex flex-wrap gap-1.5">
+              {tags(keywords.text).map((k) => (
+                <Tag key={k}>{k}</Tag>
+              ))}
+            </div>
+          </Fold>
         )}
       </div>
     </Card>

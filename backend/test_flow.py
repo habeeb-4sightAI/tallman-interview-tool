@@ -1029,7 +1029,11 @@ with TestClient(app) as c:
                                 "Interviewer: What do customers call it?\nTeam member: Hot sticks, or shotguns."), w["user"]
     assert "Team member 2:\nInterviewer: What do customers call it?\nTeam member: Linemen say hot stick." in w["user"]
     assert "Sam" not in w["user"] and "Other Person" not in w["user"] and "What do you mean?" not in w["user"]
-    assert w["user"].endswith("Research notes:\nHot sticks are insulated poles.")
+    assert "Research notes:\nHot sticks are insulated poles.\n\nTallman's other categories." in w["user"]
+    assert "\n- Hot sticks:" not in w["user"], "only the other categories"
+    others = [x for x in tdb.categories.find({"_id": {"$ne": hs}}).sort("_id", 1)]
+    assert others and w["user"].endswith("\n".join(
+        f"- {x['name']}: {', '.join(x.get('subcategories') or []) or '(no product types listed)'}" for x in others)), w["user"][-400:]
     st = c.get(SM).json()["story"]
     assert st["text"] == f"summary {len(writes)}" and not st["stale"] and tdb.stories.find_one()["prompt_version"] == 1
     assert c.put(RS, json={"text": "Changed."}).json()["ok"] and c.get(SM).json()["story"]["stale"], "new research"
@@ -1048,6 +1052,21 @@ with TestClient(app) as c:
     assert (sp["text"], sp["version"], sp["model"]) == (ai.STORY, 1, settings.default("model.summary"))
     for method, url in [("post", STY), ("put", RS)]:
         assert noadm.request(method, url, json={"text": "x"}).status_code == 401, (method, url)
+    # Admins can correct a summary and the story by hand; writing again replaces the edit.
+    assert c.put(f"/api/admin/summaries/{hs}/rep_o", json={"text": "  Corrected by hand.  "}).json()["ok"]
+    mine = next(p for p in c.get(SM).json()["people"] if p["rep_id"] == "rep_o")["summary"]
+    assert mine["text"] == "Corrected by hand." and mine["edited_at"]
+    assert c.put(f"/api/admin/summaries/{hs}/rep_nobody", json={"text": "x"}).status_code == 404
+    assert c.put(f"/api/admin/summaries/{hs}/rep_o", json={"text": "   "}).status_code == 400
+    assert c.put(f"/api/admin/summaries/{hs}/rep_o", json={"text": ""}).status_code == 422
+    assert c.put(STY, json={"text": "Story fixed."}).json()["ok"]
+    st = c.get(SM).json()["story"]
+    assert st["text"] == "Story fixed." and st["edited_at"]
+    assert c.put("/api/admin/stories/cat_nope", json={"text": "x"}).status_code == 404
+    assert c.post(STY).json()["ok"] and c.get(SM).json()["story"]["edited_at"] is None, "written again: the edit is gone"
+    for method, url in [("put", f"/api/admin/summaries/{hs}/rep_o"), ("put", STY)]:
+        assert noadm.request(method, url, json={"text": "x"}).status_code == 401, (method, url)
+
     # Removing a person takes their summaries, and the story that holds their words.
     assert c.delete("/api/admin/reps/rep_s").json()["ok"] and not tdb.summaries.count_documents({"rep_id": "rep_s"})
     assert not tdb.stories.count_documents({})

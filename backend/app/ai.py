@@ -166,6 +166,7 @@ Rules:
 - Use only what the team member said. Never add facts, products, names or examples of your own.
 - Keep their own words, and quote customer wording exactly when they gave it.
 - Keep every distinct name, term, user type and use case they mentioned, even ones said only once.
+- Leave out filler and repeats, the way people talk when they speak ("someone's going to be using", "you know", "kind of", the same point said twice). Never drop a technical word, number, size, name or anything that changes what they meant.
 - Leave out the names of customers and people, and prices. Keep brand and product names: customers often use a brand as the word for the product.
 - Short: a line or a few short sentences per question."""
 
