@@ -1670,7 +1670,7 @@ const TURN_LABEL = {
 } as const
 
 /** One turn: the question, the raw answer, and how it was given. */
-function TurnView({
+export function TurnView({
   t,
   hideMainQuestion = false,
 }: {
@@ -1739,10 +1739,12 @@ function TurnView({
           <p className="mt-1 whitespace-pre-wrap">{t.stt_text}</p>
         </details>
       )}
-      {t.audio_ids.map((id) => (
+      {t.audio_ids.map((id, i) => (
         <VoiceNote
           key={id}
           src={`/api/admin/audio/${id}`}
+          // The length measured when it was recorded: browser WebM files don't carry their own.
+          duration={t.audio_ms?.[i] ? t.audio_ms[i]! / 1000 : undefined}
           accent={brandHex()}
           size="sm"
           className="mt-2.5 max-w-sm"
