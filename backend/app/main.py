@@ -737,4 +737,7 @@ if DIST.is_dir():
         if path.startswith("api/"):
             raise HTTPException(404, "Not found")
         f = DIST / path
-        return FileResponse(f if path and f.is_file() and DIST in f.resolve().parents else DIST / "index.html")
+        if path and f.is_file() and DIST in f.resolve().parents:
+            return FileResponse(f)
+        # The page itself is never served from a stale cache, so a deploy shows at once; assets/ names change per build.
+        return FileResponse(DIST / "index.html", headers={"Cache-Control": "no-cache"})
