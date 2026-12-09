@@ -42,7 +42,9 @@ FIBER = {"name": "Fiberglass Tools & Accessories",
 STICKS = ("It's all the insulated fiberglass sticks linemen use to work on energized lines from a distance: shotgun sticks, "
           "hot sticks, link sticks, measuring sticks, and the attachments that go on the end.")
 GLOVES = "Lineman gloves, class 2s, hot gloves, insulating gloves, and for line hose they say snakes."
-STORY = ["last time", "take me through", "earlier"]  # a story probe, or the stray "Earlier, ...", on a what-do-they-call-it question
+STORY = ["last time", "take me through", "earlier"]
+ATTRS = "What are the most important attributes when choosing a product in this category?"
+CRIMPERS = {"name": "Crimpers", "subcategories": ["11 TON CRIMPERS", "12 TON CRIMPERS", "15 TON CRIMPERS", "6 TON CRIMPERS"]}  # a story probe, or the stray "Earlier, ...", on a what-do-they-call-it question
 
 # (latest words, question on the table, expected kind, extra: main question / thread / category / thin)
 CASES = [
@@ -108,6 +110,10 @@ CASES = [
      "Contractors ask for a glove kit with protectors and a bag.", USERS, "answer", {"category": RUBBER, "never": STORY}),
     ("Most just say hot stick. Or they ask for a shotgun, meaning the shotgun stick.", CALL, "answer",
      {"category": FIBER, "thin": True, "never": STORY}),
+    # Sizes and ratings only from the person: the catalog's "12 TON CRIMPERS" is never put in their mouth.
+    ("Size mostly.", ATTRS, "answer", {"category": CRIMPERS, "thin": True, "never": [" ton", "tons", "tonnage"]}),
+    ("The force it puts out, and the die for the connector.", ATTRS, "answer",
+     {"category": CRIMPERS, "never": [" ton", "tons", "tonnage"]}),
 ]
 
 
