@@ -355,12 +355,12 @@ async def admin_invite_preview(rep_id: str, base_url: str):
         raise HTTPException(404, "Not found")
     subject, body = invites.compose(rep["name"], f"{base_url.rstrip('/')}/i/{rep['invite_token']}", base_url.rstrip("/"),
                                     await settings.load())
-    return {"to": rep.get("email") or "", "subject": subject, "body": body, "can_send": invites.smtp_ready()}
+    return {"to": rep.get("email") or "", "subject": subject, "body": body, "can_send": invites.can_send()}
 
 
 @app.post("/api/admin/reps/{rep_id}/invite", dependencies=adm)
 async def admin_invite(rep_id: str, body: InviteIn):
-    """Send the invite by email (SMTP), or record that a draft was opened in the admin's email app."""
+    """Send the invite by email (Graph or SMTP), or record that a draft was opened in the admin's email app."""
     rep = await D.db.reps.find_one({"_id": rep_id})
     if not rep:
         raise HTTPException(404, "Not found")
@@ -370,7 +370,7 @@ async def admin_invite(rep_id: str, body: InviteIn):
     if not body.base_url.startswith(("http://", "https://")):
         raise HTTPException(400, "Bad link address")
     if body.method == "email":
-        if not invites.smtp_ready():
+        if not invites.can_send():
             raise HTTPException(400, "Email sending isn’t set up on the server")
         base = body.base_url.rstrip("/")
         subject, text = invites.compose(rep["name"], f"{base}/i/{rep['invite_token']}", base, await settings.load())
@@ -378,7 +378,7 @@ async def admin_invite(rep_id: str, body: InviteIn):
             await asyncio.to_thread(invites.send, to, subject, text)
         except Exception as e:  # noqa: BLE001
             log.warning("invite email to %s failed: %s", rep_id, e)
-            raise HTTPException(502, "The email server refused the message. Check the SMTP settings.") from None
+            raise HTTPException(502, "The email service refused the message. Check the mail settings on the server.") from None
     await D.db.reps.update_one(
         {"_id": rep_id},
         {"$set": {"email": to, "invited_at": D.now(), "invited_to": to, "invite_method": body.method}},

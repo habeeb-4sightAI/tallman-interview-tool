@@ -440,6 +440,39 @@ with TestClient(app) as c:
     assert row["invite_method"] == "email" and row["email"] == "chris.d@example.com"
     assert "https://discovery.example.com\nwith your email" in m.get_content()
 
+    # Microsoft Graph instead of SMTP (Microsoft 365 that blocks password sign-in): a token, then sendMail as MAIL_FROM.
+    graph_calls: list = []
+    refuse = []
+
+    def graph(req):
+        graph_calls.append(req)
+        if req.url.host == "login.microsoftonline.com":
+            return httpx.Response(200, json={"access_token": "tok123"})
+        return httpx.Response(403, json={"error": "denied"}) if refuse else httpx.Response(202)
+
+    inv._http = lambda **kw: httpx.Client(transport=httpx.MockTransport(graph), **kw)
+    os.environ.update(MS_TENANT_ID="tenant-1", MS_CLIENT_ID="client-1", MS_CLIENT_SECRET="secret-1", MAIL_FROM="me@example.com")
+    sent.clear()
+    assert c.post(f"/api/admin/reps/{rid}/invite", json={**body, "email": "chris.g@example.com"}).json()["ok"]
+    assert not sent, "Graph, not SMTP"
+    tok_req, mail_req = graph_calls
+    assert str(tok_req.url) == "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+    form = dict(x.split("=", 1) for x in tok_req.content.decode().split("&"))
+    assert (form["client_id"], form["grant_type"], form["client_secret"]) == ("client-1", "client_credentials", "secret-1")
+    assert str(mail_req.url) == "https://graph.microsoft.com/v1.0/users/me%40example.com/sendMail"
+    assert mail_req.headers["authorization"] == "Bearer tok123"
+    gm = json.loads(mail_req.content)
+    assert gm["message"]["toRecipients"] == [{"emailAddress": {"address": "chris.g@example.com"}}] and gm["saveToSentItems"]
+    assert f"https://discovery.example.com/i/{tok}" in gm["message"]["body"]["content"]
+    assert tdb.reps.find_one({"_id": rid})["email"] == "chris.g@example.com"
+    refuse.append(1)
+    r = c.post(f"/api/admin/reps/{rid}/invite", json={**body, "email": "chris.h@example.com"})
+    assert r.status_code == 502 and "mail settings" in r.json()["detail"]
+    assert tdb.reps.find_one({"_id": rid})["email"] == "chris.g@example.com", "a refused send changes nothing"
+    for k in ("MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET", "MAIL_FROM"):
+        os.environ.pop(k)
+    inv._http = httpx.Client
+
     # Admin reset: old link dead, signed out everywhere, new link sets a new password.
     assert c.get("/api/me").status_code == 200
     assert c.post("/api/admin/reps/rep_t/reset").json()["ok"]
