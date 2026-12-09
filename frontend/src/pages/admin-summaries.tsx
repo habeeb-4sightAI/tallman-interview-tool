@@ -17,6 +17,7 @@ import {
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -614,6 +615,8 @@ export function AdminSummaries() {
   )
   const view = data?.id === c ? data : null
   const person = view?.people.find((x) => x.rep_id === who)
+  const [notesDirty, setNotesDirty] = useState(false)
+  const side = !person && !!view?.people.length
 
   return (
     <main>
@@ -678,22 +681,45 @@ export function AdminSummaries() {
       {view && (
         <>
           {/* The people first (one person, or everyone's summaries), then the story, then the test. */}
-          {person ? (
-            <PersonSummary
-              key={person.rep_id}
+          {/* What the story is written from: the people's summaries and the research notes, side by side
+              when there are summaries to list; otherwise the notes run full width below. */}
+          <div
+            className={cn(
+              side && "lg:grid lg:grid-cols-2 lg:items-start lg:gap-8"
+            )}
+          >
+            <div className="min-w-0">
+              {person ? (
+                <PersonSummary
+                  key={person.rep_id}
+                  view={view}
+                  person={person}
+                  onClose={() => setParams({ c })}
+                  onChange={reload}
+                />
+              ) : (
+                <PeopleSection
+                  key={`people-${view.id}`}
+                  view={view}
+                  narrow={side}
+                  onChange={reload}
+                />
+              )}
+            </div>
+            <ResearchPanel
+              key={`notes-${view.id}`}
               view={view}
-              person={person}
-              onClose={() => setParams({ c })}
               onChange={reload}
+              onDirty={setNotesDirty}
+              side={side}
             />
-          ) : (
-            <PeopleSection
-              key={`people-${view.id}`}
-              view={view}
-              onChange={reload}
-            />
-          )}
-          <StoryCard key={`story-${view.id}`} view={view} onChange={reload} />
+          </div>
+          <StoryCard
+            key={`story-${view.id}`}
+            view={view}
+            notesDirty={notesDirty}
+            onChange={reload}
+          />
           <AskCard key={`ask-${view.id}`} view={view} />
         </>
       )}
@@ -711,31 +737,120 @@ function SectionTitle({ title, note }: { title: string; note: string }) {
   )
 }
 
-/** The category story, and the research notes it was written from (folded away once there). */
-function StoryCard({
+/**
+ * Research notes read as text: a line ending in ":" is a heading, "- " lines are
+ * items, and an item "NAME (note): a, b, c" shows its name, note and contents apart.
+ */
+function ResearchView({ text }: { text: string }) {
+  const lines = text.split("\n")
+  const out: ReactNode[] = []
+  let items: ReactNode[] = []
+  const flush = () => {
+    if (items.length)
+      out.push(
+        <ul
+          key={`u${out.length}`}
+          className="grid items-start gap-x-8 gap-y-2 @md:grid-cols-2 @4xl:grid-cols-3"
+        >
+          {items}
+        </ul>
+      )
+    items = []
+  }
+  lines.forEach((raw, i) => {
+    const line = raw.trim()
+    if (!line) return flush()
+    if (line.startsWith("- ")) {
+      const body = line.slice(2)
+      const m = body.match(/^([^:()]+?)\s*(?:\(([^)]*)\))?:\s+(.+)$/)
+      const list = m ? m[3].split(/,\s+/) : []
+      items.push(
+        <li key={i} className="text-[13px] leading-relaxed">
+          {m ? (
+            <details className="group/item">
+              <summary className="flex cursor-pointer list-none items-baseline gap-1.5 select-none [&::-webkit-details-marker]:hidden">
+                <ChevronDownIcon className="size-3.5 shrink-0 -rotate-90 self-center text-muted-foreground transition-transform duration-150 group-open/item:rotate-0" />
+                <span className="font-medium">{m[1]}</span>
+                <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {list.length}
+                </span>
+              </summary>
+              <div className="mt-1.5 ml-5">
+                {m[2] && (
+                  <p className="text-xs text-muted-foreground">{m[2]}</p>
+                )}
+                <ul className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
+                  {list.map((x, j) => (
+                    <li key={j}>{x}</li>
+                  ))}
+                </ul>
+              </div>
+            </details>
+          ) : (
+            <span className="text-pretty">{body}</span>
+          )}
+        </li>
+      )
+      return
+    }
+    flush()
+    out.push(
+      line.endsWith(":") && line.length <= 60 ? (
+        <h4
+          key={i}
+          className="mt-4 text-[11px] font-medium tracking-wide text-muted-foreground uppercase first:mt-0"
+        >
+          {line.slice(0, -1)}
+        </h4>
+      ) : (
+        <p
+          key={i}
+          className={cn(
+            "text-[13px] leading-relaxed text-pretty",
+            line.endsWith(":") && "text-xs text-muted-foreground italic"
+          )}
+        >
+          {line.endsWith(":") ? line.slice(0, -1) : line}
+        </p>
+      )
+    )
+  })
+  flush()
+  return <div className="flex flex-col gap-2">{out}</div>
+}
+
+/**
+ * The category's research notes: read as text, edited in place. Sits beside the people's
+ * summaries (below them on narrow screens), the other thing the story is written from.
+ */
+function ResearchPanel({
   view,
   onChange,
+  onDirty,
+  side,
 }: {
   view: CategorySummaries
   onChange: () => void
+  onDirty: (dirty: boolean) => void
+  /** Beside the people's summaries (sticky, half width) rather than full width below them. */
+  side: boolean
 }) {
   const [draft, setDraft] = useState(view.research)
+  const [editingNotes, setEditingNotes] = useState(!view.research)
   const [saving, setSaving] = useState(false)
-  const [writing, setWriting] = useState(false)
   const box = useRef<HTMLTextAreaElement>(null)
   // Grow the box to its whole text. CSS field-sizing does this in Chrome only; elsewhere the box
   // stayed five lines tall and the notes looked cut off.
   const fit = () => {
     const el = box.current
-    if (!el || !el.offsetParent) return // folded away: measured again on open
+    if (!el || !el.offsetParent) return
     el.style.height = "auto"
     el.style.height = `${el.scrollHeight + 2}px`
   }
-  useLayoutEffect(fit, [draft])
+  useLayoutEffect(fit, [draft, editingNotes])
   const dirty = draft.trim() !== view.research
   const tooLong = draft.length > MAX_RESEARCH
-  const canWrite = view.people.length > 0 || !!view.research
-  const bs = view.story ? blocks(view.story.text) : []
+  useEffect(() => onDirty(dirty), [dirty, onDirty])
 
   const save = async () => {
     setSaving(true)
@@ -745,6 +860,7 @@ function StoryCard({
         json: { text: draft },
       })
       toast.success("Research notes saved.")
+      setEditingNotes(!draft.trim())
       onChange()
     } catch (e) {
       toast.error(errorText(e, "Couldn’t save. Try again."))
@@ -752,6 +868,127 @@ function StoryCard({
       setSaving(false)
     }
   }
+
+  return (
+    <aside
+      aria-label="Research notes"
+      className={cn(
+        CARD,
+        "@container mt-8 flex animate-rise flex-col overflow-hidden bg-card",
+        side && "lg:sticky lg:top-20 lg:mt-10 lg:max-h-[calc(100dvh-8.5rem)]"
+      )}
+      style={rise(2)}
+    >
+      <div className="flex items-center gap-2 px-5 pt-5 pb-3">
+        <div className="min-w-0">
+          <h2 className="font-heading text-xl">Research notes</h2>
+          <p className="text-xs text-muted-foreground tabular-nums">
+            {view.research
+              ? `${view.research.length.toLocaleString("en-US")} characters · the story is written from these and the summaries`
+              : "None yet"}
+          </p>
+        </div>
+        {!editingNotes && (
+          <Button
+            variant="outline"
+            className={cn("ml-auto h-8 rounded-full px-3 text-xs", PRESS)}
+            onClick={() => setEditingNotes(true)}
+          >
+            {view.research ? "Edit" : "Add notes"}
+          </Button>
+        )}
+      </div>
+
+      {editingNotes ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-5 pb-5">
+          <p className="text-xs text-pretty text-muted-foreground">
+            What this category’s products are and do, from the catalog or
+            product sheets. The story takes what the category is from these
+            notes, and how customers talk from the answers.
+          </p>
+          <Textarea
+            ref={box}
+            aria-label="Research notes text"
+            placeholder="Product names, ratings, how they’re used, and which lookalike products belong to other categories."
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            aria-invalid={tooLong || undefined}
+            className="mt-3 field-sizing-fixed min-h-40 shrink-0 resize-y overflow-hidden rounded-xl bg-background text-[13px] leading-relaxed"
+          />
+          <div className="sticky bottom-0 -mx-5 mt-2 flex flex-wrap items-center gap-2 bg-card px-5 py-2">
+            <Button
+              className={cn("h-9 rounded-full px-4", PRESS)}
+              disabled={!dirty || tooLong || saving}
+              onClick={save}
+            >
+              {saving && <Spinner data-icon="inline-start" />}
+              Save
+            </Button>
+            <Button
+              variant="ghost"
+              className={cn("h-9 rounded-full px-3", PRESS)}
+              disabled={saving}
+              onClick={() => {
+                setDraft(view.research)
+                setEditingNotes(false)
+              }}
+            >
+              Cancel
+            </Button>
+            <span
+              className={cn(
+                "ml-auto text-xs tabular-nums",
+                tooLong ? "text-destructive" : "text-muted-foreground"
+              )}
+            >
+              {draft.length.toLocaleString("en-US")} /{" "}
+              {MAX_RESEARCH.toLocaleString("en-US")}
+            </span>
+          </div>
+          {dirty && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Save the notes before writing the story.
+            </p>
+          )}
+        </div>
+      ) : view.research ? (
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5">
+          <ResearchView text={view.research} />
+        </div>
+      ) : (
+        <p className="px-5 pb-5 text-sm text-pretty text-muted-foreground">
+          What this category’s products are and do, from the catalog or product
+          sheets. The story takes what the category is from these notes.
+        </p>
+      )}
+
+      <p className="border-t border-border/60 px-5 py-3 text-xs text-muted-foreground">
+        How the story is written is the Story prompt under{" "}
+        <Link
+          to="/admin/prompt?p=story"
+          className="underline underline-offset-4 hover:text-foreground"
+        >
+          Prompt
+        </Link>
+        .
+      </p>
+    </aside>
+  )
+}
+
+/** The category story, written from the people's summaries and the research notes. */
+function StoryCard({
+  view,
+  notesDirty,
+  onChange,
+}: {
+  view: CategorySummaries
+  notesDirty: boolean
+  onChange: () => void
+}) {
+  const [writing, setWriting] = useState(false)
+  const canWrite = view.people.length > 0 || !!view.research
+  const bs = view.story ? blocks(view.story.text) : []
 
   const [editing, setEditing] = useState(false)
   const write = async () => {
@@ -798,6 +1035,9 @@ function StoryCard({
           {view.story?.stale && (
             <Badge variant="secondary">New answers or notes since</Badge>
           )}
+          {notesDirty && (
+            <Badge variant="outline">Save the research notes first</Badge>
+          )}
           {view.story && !editing && (
             <>
               <Button
@@ -820,7 +1060,7 @@ function StoryCard({
           )}
           <Button
             className={cn("h-10 rounded-full px-4", PRESS)}
-            disabled={!canWrite || dirty || writing}
+            disabled={!canWrite || notesDirty || writing}
             onClick={write}
           >
             {writing ? (
@@ -864,71 +1104,10 @@ function StoryCard({
       ) : (
         <p className="text-sm text-muted-foreground">
           {canWrite
-            ? "Not written yet. Add research notes below if you have them, then Write story."
-            : "Add research notes below, or wait for answers, to write a story."}
+            ? "Not written yet. Add research notes beside the summaries if you have them, then Write story."
+            : "Add research notes beside the summaries, or wait for answers, to write a story."}
         </p>
       )}
-
-      <details
-        className="group rounded-2xl bg-muted/60 px-4 py-3"
-        open={!view.research || dirty}
-        onToggle={fit}
-      >
-        <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium select-none [&::-webkit-details-marker]:hidden">
-          <ChevronDownIcon className="size-4 -rotate-90 text-muted-foreground transition-transform duration-150 group-open:rotate-0" />
-          Research notes
-          <span className="font-normal text-muted-foreground">
-            {view.research
-              ? `· ${view.research.length.toLocaleString("en-US")} characters`
-              : "· none yet"}
-          </span>
-        </summary>
-        <p className="mt-2 text-sm text-pretty text-muted-foreground">
-          What this category’s products are and do, from the catalog or product
-          sheets. The story takes what the category is from these notes, and how
-          customers talk from the answers.
-        </p>
-        <Textarea
-          ref={box}
-          aria-label="Research notes"
-          placeholder="Product names, ratings, how they’re used, and which lookalike products belong to other categories."
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          aria-invalid={tooLong || undefined}
-          className="mt-3 field-sizing-fixed min-h-32 resize-y overflow-hidden rounded-xl bg-background"
-        />
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            className={cn("h-10 rounded-full px-4", PRESS)}
-            disabled={!dirty || tooLong || saving}
-            onClick={save}
-          >
-            {saving && <Spinner data-icon="inline-start" />}
-            Save notes
-          </Button>
-          <span
-            className={cn(
-              "ml-auto text-xs tabular-nums",
-              tooLong ? "text-destructive" : "text-muted-foreground"
-            )}
-          >
-            {dirty
-              ? "Save the notes before writing the story"
-              : `${draft.length.toLocaleString("en-US")} / ${MAX_RESEARCH.toLocaleString("en-US")}`}
-          </span>
-        </div>
-        <p className="mt-3 text-xs text-muted-foreground">
-          How the story is written is the Story prompt under{" "}
-          <Link
-            to="/admin/prompt?p=story"
-            className="underline underline-offset-4 hover:text-foreground"
-          >
-            Prompt
-          </Link>
-          .
-        </p>
-      </details>
     </Card>
   )
 }
@@ -1086,9 +1265,12 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
 /** Each person's summary of the category: keywords up front, the full summary folded. */
 function PeopleSection({
   view,
+  narrow = false,
   onChange,
 }: {
   view: CategorySummaries
+  /** Half the page wide (research notes beside it): one card per row. */
+  narrow?: boolean
   onChange: () => void
 }) {
   const [writing, setWriting] = useState(false)
@@ -1175,7 +1357,12 @@ function PeopleSection({
           Nobody has answered in {view.name} yet.
         </p>
       )}
-      <div className="mt-5 grid items-start gap-5 md:grid-cols-2">
+      <div
+        className={cn(
+          "mt-5 grid items-start gap-5 md:grid-cols-2",
+          narrow && "lg:grid-cols-1"
+        )}
+      >
         {view.people.map((p, i) => {
           const bs = p.summary ? blocks(p.summary.text) : []
           return (
