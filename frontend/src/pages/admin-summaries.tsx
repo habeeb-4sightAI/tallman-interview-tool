@@ -578,9 +578,17 @@ function picked(text: string | null) {
   }
 }
 
-function Fold({ label, children }: { label: string; children: ReactNode }) {
+function Fold({
+  label,
+  children,
+  open = false,
+}: {
+  label: string
+  children: ReactNode
+  open?: boolean
+}) {
   return (
-    <details className="group">
+    <details className="group" open={open}>
       <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
         <ChevronDownIcon className="size-4 -rotate-90 transition-transform duration-150 group-open:rotate-0" />
         {label}
@@ -1312,6 +1320,7 @@ function PersonSummary({
       <div className="flex flex-col gap-4 border-t pt-5">
         {/* Exactly what they entered: never changed, so they can check it against the summary. */}
         <Fold
+          open
           label={`What they said, word for word${turns.length ? ` (${turns.length})` : ""}`}
         >
           {!rep ? (
