@@ -74,6 +74,12 @@ Transaction data, written as people use the tool:
 - `audio.files` / `audio.chunks`: the voice recordings (GridFS).
 - `auth_sessions`: who is signed in where; expired ones are removed by MongoDB.
 
+## Deploy
+
+`.github/workflows/deploy.yml` (GitHub Actions). Every pull request runs the checks: `test_flow.py` against a throwaway MongoDB, and the frontend typecheck, lint and build. Every push to `main` runs them, then deploys to the live server (https://tallmaninterview.4sightai.com): it copies `backend/` and the built `frontend/dist/` over SSH into `~/tallman` (the server's `.env` and installed packages stay), runs `uv sync`, restarts the `tallman` user service and checks that the site answers with the new build. A failed check deploys nothing, and the app keeps running the old version until the new packages are in. **Actions → Test and deploy → Run workflow** deploys `main` again by hand.
+
+One-time setup: a deploy key in the server's `~/.ssh/authorized_keys`, and two repository secrets (Settings → Secrets and variables → Actions): `VM_SSH_KEY`, that key's private half, and `VM_USER`, the login on the server. The server's host key is pinned in the workflow, so a deploy never talks to another machine.
+
 ## Check
 
 `cd backend && uv run python test_flow.py` — runs the whole interview loop and admin API against a throwaway database on the local MongoDB (never the database in `.env`; no OpenRouter calls).
