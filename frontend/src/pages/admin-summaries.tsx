@@ -29,7 +29,6 @@ import {
   type AskAnswer,
   type CategorySummaries,
   type Overview,
-  type RepDetail,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import {
@@ -38,7 +37,6 @@ import {
   plural,
   rise,
   shortDate,
-  TurnView,
   useLoad,
 } from "@/pages/admin"
 
@@ -150,7 +148,7 @@ const Prose = ({ children }: { children: ReactNode }) => (
 )
 
 /** One block, drawn by what it is: names, terms, requests, lookalikes, keywords, or plain text. */
-function BlockView({ b }: { b: Block }) {
+function BlockView({ b, full = false }: { b: Block; full?: boolean }) {
   const label = b.label.toLowerCase()
   const n = b.items.length
 
@@ -321,7 +319,7 @@ function BlockView({ b }: { b: Block }) {
           {b.label}
         </BlockTitle>
       )}
-      <Lead text={b.text} />
+      {full ? <Prose>{b.text}</Prose> : <Lead text={b.text} />}
     </section>
   )
 }
@@ -470,7 +468,7 @@ export function AdminSummaries() {
       {view && (
         <>
           {person && (
-            <PersonAnswers
+            <PersonSummary
               key={person.rep_id}
               view={view}
               person={person}
@@ -976,8 +974,8 @@ function PeopleSection({
   )
 }
 
-/** One person in this category: their summary in full, then every question and answer, in order. */
-function PersonAnswers({
+/** One person in this category: their summary, shown in full. */
+function PersonSummary({
   view,
   person,
   onClose,
@@ -986,14 +984,6 @@ function PersonAnswers({
   person: CategorySummaries["people"][number]
   onClose: () => void
 }) {
-  const [rep] = useLoad<RepDetail>(
-    `/admin/reps/${encodeURIComponent(person.rep_id)}`
-  )
-  const turns = (rep?.sessions ?? [])
-    .filter((s) => s.category_id === view.id)
-    .flatMap((s) => s.turns)
-    .sort((a, b) => a.answered_at.localeCompare(b.answered_at))
-  const voice = turns.reduce((n, t) => n + t.audio_ids.length, 0)
   return (
     <Card className={cn(CARD, "mt-8 animate-rise gap-6 px-6 py-6 sm:px-8")}>
       <div className="flex flex-wrap items-center gap-3">
@@ -1006,11 +996,13 @@ function PersonAnswers({
           </h3>
           <span className="text-xs text-muted-foreground tabular-nums">
             {plural(person.answers, "answer")}
-            {voice > 0 && ` · ${plural(voice, "voice note")}`}
             {person.summary &&
               ` · summary written ${shortDate(person.summary.written_at)}`}
           </span>
         </div>
+        {person.summary?.stale && (
+          <Badge variant="secondary">Answered more since</Badge>
+        )}
         <Button
           variant="ghost"
           className={cn("h-10 rounded-full px-3.5", PRESS)}
@@ -1021,29 +1013,16 @@ function PersonAnswers({
       </div>
 
       {person.summary ? (
-        <Fold label="Their summary">
-          <div className="flex flex-col gap-5">
-            {blocks(person.summary.text).map((b, i) => (
-              <BlockView key={i} b={b} />
-            ))}
-          </div>
-        </Fold>
+        <div className="flex flex-col gap-6">
+          {blocks(person.summary.text).map((b, i) => (
+            <BlockView key={i} b={b} full />
+          ))}
+        </div>
       ) : (
         <p className="text-sm text-muted-foreground">
-          No summary written yet: Summarize above writes it.
+          No summary written yet. Summarize, further down, writes it.
         </p>
       )}
-
-      <div className="flex flex-col gap-6 border-t pt-6">
-        <h4 className="text-sm font-medium">What they said</h4>
-        {!rep ? (
-          <Spinner className="text-muted-foreground" />
-        ) : turns.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No answers found.</p>
-        ) : (
-          turns.map((t) => <TurnView key={t.id} t={t} />)
-        )}
-      </div>
     </Card>
   )
 }
