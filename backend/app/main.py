@@ -668,6 +668,30 @@ async def admin_ask(body: AskIn):
     return out
 
 
+class EditTextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=20_000)
+
+
+@app.put("/api/admin/summaries/{category_id}/{rep_id}", dependencies=adm)
+async def admin_edit_summary(category_id: str, rep_id: str, body: EditTextIn):
+    """Correct one person's summary by hand (kept until it is written again)."""
+    if not body.text.strip():
+        raise HTTPException(400, "The summary can’t be empty")
+    if not await admin.edit_summary(category_id, rep_id, body.text):
+        raise HTTPException(404, "No summary to edit")
+    return {"ok": True}
+
+
+@app.put("/api/admin/stories/{category_id}", dependencies=adm)
+async def admin_edit_story(category_id: str, body: EditTextIn):
+    """Correct the category story by hand (kept until it is written again)."""
+    if not body.text.strip():
+        raise HTTPException(400, "The story can’t be empty")
+    if not await admin.edit_story(category_id, body.text):
+        raise HTTPException(404, "No story to edit")
+    return {"ok": True}
+
+
 class ResearchIn(BaseModel):
     text: str = Field(max_length=20_000)
 

@@ -1,5 +1,6 @@
 import {
   ArrowRightIcon,
+  PencilIcon,
   BanIcon,
   BookOpenIcon,
   CheckIcon,
@@ -214,6 +215,69 @@ function Source({ tag, terms }: { tag?: string; terms: string }) {
         )}
       </span>
     </span>
+  )
+}
+
+/** Correct an AI text by hand: the whole text in a box that fits it, then Save or Cancel. */
+function EditText({
+  initial,
+  what,
+  onSave,
+  onCancel,
+}: {
+  initial: string
+  what: string
+  onSave: (text: string) => Promise<void>
+  onCancel: () => void
+}) {
+  const [text, setText] = useState(initial)
+  const [saving, setSaving] = useState(false)
+  const box = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el) return
+    el.style.height = "auto"
+    el.style.height = `${el.scrollHeight + 2}px`
+  }, [text])
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-sm text-muted-foreground">
+        Edit the {what}. Keep the section names and the “- term | note” lines so
+        it still shows in sections. Writing it again later replaces your edit.
+      </p>
+      <Textarea
+        ref={box}
+        aria-label={`Edit the ${what}`}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        className="field-sizing-fixed min-h-40 resize-y overflow-hidden rounded-xl bg-background font-mono text-[13px] leading-relaxed md:text-[13px]"
+      />
+      <div className="flex gap-2">
+        <Button
+          className={cn("h-10 rounded-full px-4", PRESS)}
+          disabled={saving || !text.trim() || text.trim() === initial.trim()}
+          onClick={async () => {
+            setSaving(true)
+            try {
+              await onSave(text)
+            } finally {
+              setSaving(false)
+            }
+          }}
+        >
+          {saving && <Spinner data-icon="inline-start" />}
+          Save
+        </Button>
+        <Button
+          variant="ghost"
+          className={cn("h-10 rounded-full px-4", PRESS)}
+          disabled={saving}
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
+      </div>
+    </div>
   )
 }
 
@@ -612,6 +676,7 @@ export function AdminSummaries() {
               view={view}
               person={person}
               onClose={() => setParams({ c })}
+              onChange={reload}
             />
           ) : (
             <PeopleSection
@@ -680,7 +745,13 @@ function StoryCard({
     }
   }
 
+  const [editing, setEditing] = useState(false)
   const write = async () => {
+    if (
+      view.story?.edited_at &&
+      !window.confirm("Writing the story again replaces your edits. Go ahead?")
+    )
+      return
     setWriting(true)
     try {
       await api(`/admin/stories/${encodeURIComponent(view.id)}`, { json: {} })
@@ -709,7 +780,9 @@ function StoryCard({
                   view.research && "the research notes",
                 ]
                   .filter(Boolean)
-                  .join(" and ")}.`
+                  .join(
+                    " and "
+                  )}.${view.story.edited_at ? ` Edited by hand ${shortDate(view.story.edited_at)}.` : ""}`
               : "What it does, what customers call it, key terms, how requests sound, and what it’s not."
           }
         />
@@ -717,15 +790,25 @@ function StoryCard({
           {view.story?.stale && (
             <Badge variant="secondary">New answers or notes since</Badge>
           )}
-          {view.story && (
-            <Button
-              variant="ghost"
-              className={cn("h-10 rounded-full px-3.5", PRESS)}
-              onClick={() => copy(view.story!.text)}
-            >
-              <CopyIcon data-icon="inline-start" />
-              Copy
-            </Button>
+          {view.story && !editing && (
+            <>
+              <Button
+                variant="ghost"
+                className={cn("h-10 rounded-full px-3.5", PRESS)}
+                onClick={() => setEditing(true)}
+              >
+                <PencilIcon data-icon="inline-start" />
+                Edit
+              </Button>
+              <Button
+                variant="ghost"
+                className={cn("h-10 rounded-full px-3.5", PRESS)}
+                onClick={() => copy(view.story!.text)}
+              >
+                <CopyIcon data-icon="inline-start" />
+                Copy
+              </Button>
+            </>
           )}
           <Button
             className={cn("h-10 rounded-full px-4", PRESS)}
@@ -742,7 +825,26 @@ function StoryCard({
         </div>
       </div>
 
-      {view.story ? (
+      {view.story && editing ? (
+        <EditText
+          initial={view.story.text}
+          what="story"
+          onCancel={() => setEditing(false)}
+          onSave={async (text) => {
+            try {
+              await api(`/admin/stories/${encodeURIComponent(view.id)}`, {
+                method: "PUT",
+                json: { text },
+              })
+              toast.success("Story saved.")
+              setEditing(false)
+              onChange()
+            } catch (e) {
+              toast.error(errorText(e, "Couldn’t save. Try again."))
+            }
+          }}
+        />
+      ) : view.story ? (
         <>
           <Counts bs={bs} />
           <ResearchNotes.Provider value={view.research}>
@@ -986,6 +1088,17 @@ function PeopleSection({
   const written = view.people.filter((p) => p.summary)
 
   const summarize = async () => {
+    // The ones about to be rewritten: all of them ("Write all again"), or the missing and out-of-date ones.
+    const edited = view.people.filter(
+      (p) => p.summary?.edited_at && (todo === 0 || p.summary.stale)
+    ).length
+    if (
+      edited &&
+      !window.confirm(
+        `This replaces ${edited === 1 ? "1 summary" : `${edited} summaries`} edited by hand. Go ahead?`
+      )
+    )
+      return
     setWriting(true)
     try {
       const r = await api<{ written: number; failed: number }>(
@@ -1107,11 +1220,14 @@ function PersonSummary({
   view,
   person,
   onClose,
+  onChange,
 }: {
   view: CategorySummaries
   person: CategorySummaries["people"][number]
   onClose: () => void
+  onChange: () => void
 }) {
+  const [editing, setEditing] = useState(false)
   const [rep] = useLoad<RepDetail>(
     `/admin/reps/${encodeURIComponent(person.rep_id)}`
   )
@@ -1136,10 +1252,22 @@ function PersonSummary({
             {plural(person.answers, "answer")}
             {person.summary &&
               ` · summary written ${shortDate(person.summary.written_at)}`}
+            {person.summary?.edited_at &&
+              ` · edited by hand ${shortDate(person.summary.edited_at)}`}
           </span>
         </div>
         {person.summary?.stale && (
           <Badge variant="secondary">Answered more since</Badge>
+        )}
+        {person.summary && !editing && (
+          <Button
+            variant="ghost"
+            className={cn("h-10 rounded-full px-3.5", PRESS)}
+            onClick={() => setEditing(true)}
+          >
+            <PencilIcon data-icon="inline-start" />
+            Edit
+          </Button>
         )}
         <Button
           variant="ghost"
@@ -1150,7 +1278,26 @@ function PersonSummary({
         </Button>
       </div>
 
-      {person.summary ? (
+      {person.summary && editing ? (
+        <EditText
+          initial={person.summary.text}
+          what={`summary for ${person.name}`}
+          onCancel={() => setEditing(false)}
+          onSave={async (text) => {
+            try {
+              await api(
+                `/admin/summaries/${encodeURIComponent(view.id)}/${encodeURIComponent(person.rep_id)}`,
+                { method: "PUT", json: { text } }
+              )
+              toast.success("Summary saved.")
+              setEditing(false)
+              onChange()
+            } catch (e) {
+              toast.error(errorText(e, "Couldn’t save. Try again."))
+            }
+          }}
+        />
+      ) : person.summary ? (
         <div className="flex flex-col gap-6">
           {main.map((b, i) => (
             <BlockView key={i} b={b} full />
