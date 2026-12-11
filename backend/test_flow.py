@@ -1067,6 +1067,39 @@ with TestClient(app) as c:
     for method, url in [("put", f"/api/admin/summaries/{hs}/rep_o"), ("put", STY)]:
         assert noadm.request(method, url, json={"text": "x"}).status_code == 401, (method, url)
 
+    # A read-back correction goes into the summary and the story only once an admin ticks it.
+    tdb.sessions.insert_one({"_id": f"s_rep_s_{hs}", "rep_id": "rep_s", "part": "B", "category_id": hs, "section": "C",
+                             "status": "complete", "revisit": False, "pending": None, "started_at": datetime.now(UTC)})
+    for cid, edit in [("conf_hs", "Also called a switch stick."), ("conf_hs_none", None)]:
+        tdb.confirmations.insert_one({"_id": cid, "session_id": f"s_rep_s_{hs}", "rep_id": "rep_s", "section": "C",
+                                      "category_id": hs, "rep_edit": edit, "confirmed_at": datetime.now(UTC)})
+    CF = "/api/admin/confirmations/conf_hs"
+
+    def sam():
+        return next(p for p in c.get(SM).json()["people"] if p["rep_id"] == "rep_s")["summary"]
+
+    def ticked():
+        sess = next(x for x in c.get("/api/admin/reps/rep_s").json()["sessions"] if x["id"] == f"s_rep_s_{hs}")
+        return {x["id"]: x["in_summary"] for x in sess["confirmations"]}
+
+    assert c.post(SM, json={"redo": True}).json()["written"] == 2 and c.post(STY).json()["ok"]
+    assert not any("switch stick" in w["user"] for w in writes), "not ticked: left out"
+    assert ticked() == {"conf_hs": False, "conf_hs_none": False} and not sam()["stale"]
+    assert c.put(CF, json={"in_summary": True}).json()["ok"] and ticked()["conf_hs"] is True
+    assert sam()["stale"] and c.get(SM).json()["story"]["stale"], "a new tick makes both out of date"
+    assert c.post(SM, json={}).json() == {"written": 1, "failed": 0}, "only Sam's"
+    assert writes[-1]["user"].endswith("Team member: Some say grab-all.\n\nInterviewer: Here are your answers read back "
+                                       "to you. Anything to correct or add?\nTeam member: Also called a switch stick."), writes[-1]["user"]
+    assert not sam()["stale"]
+    assert c.post(STY).json()["ok"] and "Team member: Also called a switch stick." in writes[-1]["user"]
+    assert not c.get(SM).json()["story"]["stale"]
+    assert c.put(CF, json={"in_summary": False}).json()["ok"] and sam()["stale"], "unticked: out of date again"
+    assert c.post(SM, json={}).json()["written"] == 1 and "switch stick" not in writes[-1]["user"]
+    assert c.put("/api/admin/confirmations/conf_hs_none", json={"in_summary": True}).status_code == 404, "nothing typed"
+    assert c.put("/api/admin/confirmations/conf_nope", json={"in_summary": True}).status_code == 404
+    assert c.put(CF, json={}).status_code == 422
+    assert noadm.request("put", CF, json={"in_summary": True}).status_code == 401
+
     # Removing a person takes their summaries, and the story that holds their words.
     assert c.delete("/api/admin/reps/rep_s").json()["ok"] and not tdb.summaries.count_documents({"rep_id": "rep_s"})
     assert not tdb.stories.count_documents({})

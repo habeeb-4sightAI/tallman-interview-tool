@@ -1372,6 +1372,45 @@ function InviteDialog(p: {
 const answersIn = (turns: Turn[]) =>
   turns.filter((t) => t.answer_status === "answered").length
 
+/** The admin decides whether a read-back correction goes into the summaries. Off until ticked. */
+function UseInSummary({ id, initial }: { id: string; initial: boolean }) {
+  const [on, setOn] = useState(initial)
+  const [busy, setBusy] = useState(false)
+  return (
+    <label className="mt-3 flex min-h-10 cursor-pointer items-start gap-3 border-t border-border/70 pt-3">
+      <input
+        type="checkbox"
+        checked={on}
+        disabled={busy}
+        onChange={async (e) => {
+          const next = e.target.checked
+          setOn(next)
+          setBusy(true)
+          try {
+            await api(`/admin/confirmations/${encodeURIComponent(id)}`, {
+              method: "PUT",
+              json: { in_summary: next },
+            })
+          } catch (err) {
+            setOn(!next)
+            toast.error(errorText(err, "Couldn’t save. Try again."))
+          } finally {
+            setBusy(false)
+          }
+        }}
+        className="mt-0.5 size-4 shrink-0 accent-foreground"
+      />
+      <span>
+        <span className="font-medium">Use in the summary</span>
+        <span className="block text-pretty text-muted-foreground">
+          Added to this person’s summary and the category story the next
+          time they’re written on the Summaries page.
+        </span>
+      </span>
+    </label>
+  )
+}
+
 export function AdminRep() {
   const { repId = "" } = useParams()
   const [rep] = useLoad<RepDetail>(`/admin/reps/${repId}`)
@@ -1494,12 +1533,17 @@ export function AdminRep() {
                       Read-back confirmed
                     </div>
                     {c.rep_edit ? (
-                      <p className="mt-1.5 whitespace-pre-wrap">
-                        <span className="text-muted-foreground">
-                          Their correction:{" "}
-                        </span>
-                        {c.rep_edit}
-                      </p>
+                      <>
+                        <p className="mt-1.5 whitespace-pre-wrap">
+                          <span className="text-muted-foreground">
+                            Their correction:{" "}
+                          </span>
+                          {c.rep_edit}
+                        </p>
+                        {s.category_id && (
+                          <UseInSummary id={c.id} initial={c.in_summary} />
+                        )}
+                      </>
                     ) : (
                       <p className="mt-1 text-muted-foreground">No changes.</p>
                     )}

@@ -345,7 +345,8 @@ async def rep_detail(rep_id: str) -> dict | None:
                 "started_at": s["started_at"],
                 "category_id": s["category_id"],
                 "turns": [_turn_out(t, lengths) for t in turns if t["session_id"] == s["_id"]],
-                "confirmations": [{"id": c["_id"], "rep_edit": c["rep_edit"], "confirmed_at": c["confirmed_at"]}
+                "confirmations": [{"id": c["_id"], "rep_edit": c["rep_edit"], "confirmed_at": c["confirmed_at"],
+                                   "in_summary": c.get("in_summary", False)}
                                   for c in confs if c["session_id"] == s["_id"]],
             }
             for s in sessions
@@ -633,10 +634,30 @@ async def _conversation(rep_id: str, category_id: str) -> list[dict]:
                                  ).sort("answered_at", 1).to_list()
 
 
-def _transcript(turns: list[dict]) -> str:
+def _transcript(turns: list[dict], confs: list[dict] | None = None) -> str:
+    """Their answers, then the read-back corrections an admin ticked for the summaries, in the same form."""
     said = {"skipped": "(skipped)", "dont_know": "(didn't know)"}
-    return "\n\n".join(f"Interviewer: {t['question_text']}\nTeam member: {t['answer_text'] or said.get(t['answer_status'], '')}"
-                       for t in turns)
+    return "\n\n".join(
+        [f"Interviewer: {t['question_text']}\nTeam member: {t['answer_text'] or said.get(t['answer_status'], '')}"
+         for t in turns]
+        + [f"Interviewer: Here are your answers read back to you. Anything to correct or add?\nTeam member: {c['rep_edit']}"
+           for c in confs or [] if c["in_summary"]])
+
+
+async def _corrections(q: dict) -> list[dict]:
+    """Read-back corrections whose tick an admin has set (on or off since), narrowed by q (category, person).
+    `in_summary_at` is the last change, so a summary written before it counts as out of date."""
+    return await D.db.confirmations.find({**q, "in_summary_at": {"$exists": True}},
+                                         {"rep_id": 1, "rep_edit": 1, "in_summary": 1, "in_summary_at": 1}
+                                         ).sort("confirmed_at", 1).to_list()
+
+
+async def use_correction(conf_id: str, on: bool) -> bool:
+    """An admin's tick: use this read-back correction in the person's summary and the category story.
+    False if there is no such correction (or the person typed none)."""
+    res = await D.db.confirmations.update_one({"_id": conf_id, "rep_edit": {"$type": "string"}},
+                                              {"$set": {"in_summary": on, "in_summary_at": D.now()}})
+    return bool(res.matched_count)
 
 
 async def summaries(category_id: str) -> dict | None:
@@ -651,7 +672,10 @@ async def summaries(category_id: str) -> dict | None:
         cur = last.setdefault(t["rep_id"], {"n": 0, "at": t["answered_at"]})
         cur["n"] += 1
         cur["at"] = max(cur["at"], t["answered_at"])
-    sums = {s["rep_id"]: s async for s in D.db.summaries.find({"category_id": category_id})}
+    for c in await _corrections({"category_id": category_id}):  # a tick changed counts like a new answer
+        if c["rep_id"] in last:
+            last[c["rep_id"]]["at"] = max(last[c["rep_id"]]["at"], c["in_summary_at"])
+    sums ={s["rep_id"]: s async for s in D.db.summaries.find({"category_id": category_id})}
     names = {r["_id"]: r["name"] for r in await D.db.reps.find({"_id": {"$in": list(last)}}, {"name": 1}).to_list()}
     people = [{
         "rep_id": rid,
@@ -687,14 +711,15 @@ async def write_summaries(category_id: str, redo: bool) -> dict | None:
 
     async def one(p: dict) -> bool:
         turns = await _conversation(p["rep_id"], category_id)
+        confs = await _corrections({"rep_id": p["rep_id"], "category_id": category_id})
         try:
-            text = await ai.write(system, f"Product category: {view['name']}\n\n{_transcript(turns)}", model=model)
+            text = await ai.write(system, f"Product category: {view['name']}\n\n{_transcript(turns, confs)}", model=model)
         except Exception as e:  # noqa: BLE001
             log.warning("summary for %s in %s failed: %s", p["rep_id"], category_id, e)
             return False
         await D.db.summaries.replace_one({"_id": f"{p['rep_id']}:{category_id}"}, {
             "rep_id": p["rep_id"], "category_id": category_id, "text": text,
-            "answered_through": turns[-1]["answered_at"], "turns": len(turns),
+            "answered_through": max([turns[-1]["answered_at"], *(c["in_summary_at"] for c in confs)]), "turns": len(turns),
             "model": model, "prompt_version": version, "written_at": D.now(),
         }, upsert=True)
         return True
@@ -735,9 +760,11 @@ async def write_story(category_id: str) -> tuple[int, str] | None:
     if not turns and not research:
         return 400, "Nobody has answered here and there are no research notes yet"
     reps = list(dict.fromkeys(t["rep_id"] for t in turns))
+    confs = await _corrections({"category_id": category_id})
     # People are numbered, not named: the story never carries names.
-    answers = "\n\n".join(f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r])}"
-                           for i, r in enumerate(reps, 1))
+    answers = "\n\n".join(
+        f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r], [c for c in confs if c['rep_id'] == r])}"
+        for i, r in enumerate(reps, 1))
     # The real category names, so "When it's not this category" points at one that exists (never a made-up name).
     others = await D.db.categories.find({"_id": {"$ne": category_id}}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
     user = (f"Category: {cat['name']}\nProduct types: {', '.join(cat.get('subcategories') or []) or '(none listed)'}\n\n"
@@ -754,7 +781,8 @@ async def write_story(category_id: str) -> tuple[int, str] | None:
         return 502, "The AI didn’t write the story. Try again."
     await D.db.stories.replace_one({"_id": category_id}, {
         "category_id": category_id, "text": text, "rep_ids": reps, "research": research,
-        "answered_through": turns[-1]["answered_at"] if turns else None,
+        "answered_through": max([*(t["answered_at"] for t in turns[-1:]), *(c["in_summary_at"] for c in confs)],
+                                default=None),
         "model": model, "prompt_version": version, "written_at": D.now(),
     }, upsert=True)
     return None
