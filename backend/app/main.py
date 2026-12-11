@@ -692,6 +692,18 @@ async def admin_edit_story(category_id: str, body: EditTextIn):
     return {"ok": True}
 
 
+class UseCorrectionIn(BaseModel):
+    in_summary: bool
+
+
+@app.put("/api/admin/confirmations/{conf_id}", dependencies=adm)
+async def admin_use_correction(conf_id: str, body: UseCorrectionIn):
+    """Tick a read-back correction to use it in the person's summary and the category story (next time they're written)."""
+    if not await admin.use_correction(conf_id, body.in_summary):
+        raise HTTPException(404, "No correction to use")
+    return {"ok": True}
+
+
 class ResearchIn(BaseModel):
     text: str = Field(max_length=20_000)
 

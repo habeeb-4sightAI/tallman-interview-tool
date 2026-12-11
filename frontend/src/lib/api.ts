@@ -227,6 +227,8 @@ export type RepDetail = {
       id: string
       rep_edit: string | null
       confirmed_at: string
+      /** An admin ticked it to go into the summary and story. */
+      in_summary: boolean
     }[]
   }[]
 }
