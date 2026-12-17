@@ -86,6 +86,7 @@ import {
   api,
   ApiError,
   brandHex,
+  errorText,
   fmtDate,
   type InvitePreview,
   type Overview,
@@ -166,6 +167,9 @@ export function AdminShell() {
             <NavLink to="/admin/questions" className={nav}>
               Questions
             </NavLink>
+            <NavLink to="/admin/categories" className={nav}>
+              Categories
+            </NavLink>
             <NavLink to="/admin/summaries" className={nav}>
               Summaries
             </NavLink>
@@ -174,6 +178,9 @@ export function AdminShell() {
             </NavLink>
             <NavLink to="/admin/settings" className={nav}>
               Settings
+            </NavLink>
+            <NavLink to="/admin/activity" className={nav}>
+              Activity
             </NavLink>
           </nav>
           <Button
@@ -261,7 +268,7 @@ export function useLoad<T>(path: string | null) {
   return [data, load] as const
 }
 
-const exportUrl = (params: Record<string, string | undefined>) => {
+export const exportUrl = (params: Record<string, string | undefined>) => {
   const q = new URLSearchParams(
     Object.entries(params).filter(([, v]) => v) as [string, string][]
   )
@@ -764,10 +771,12 @@ function CategoryCoverage({
                       <Columns2Icon />
                       Compare answers
                     </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => setRenaming(c)}>
-                      <PencilIcon />
-                      Rename…
-                    </DropdownMenuItem>
+                    {!c.parent_id && (
+                      <DropdownMenuItem onClick={() => setRenaming(c)}>
+                        <PencilIcon />
+                        Rename…
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                       variant="destructive"
@@ -844,15 +853,7 @@ function CategoryCoverage({
 export const plural = (n: number, word: string) =>
   `${n} ${word}${n === 1 ? "" : "s"}`
 
-/** The server's own sentence from a JSON `{ detail }` error, or the fallback. */
-export const errorText = (e: unknown, fallback: string) => {
-  try {
-    const detail = e instanceof ApiError && JSON.parse(e.message).detail
-    return typeof detail === "string" ? detail : fallback
-  } catch {
-    return fallback
-  }
-}
+export { errorText }
 
 /**
  * A dialog for one item. It keeps showing the last item while it animates
@@ -1052,7 +1053,7 @@ function RenameCategory({
 }
 
 /** What a removal deletes and how to word it. */
-type Removal = {
+export type Removal = {
   name: string
   path: string
   body: string
@@ -1091,7 +1092,7 @@ const removeCategory = (c: Category): Removal => ({
     : undefined,
 })
 
-function ConfirmRemove({
+export function ConfirmRemove({
   removal: r,
   onClose,
   onDone,
@@ -1403,8 +1404,8 @@ function UseInSummary({ id, initial }: { id: string; initial: boolean }) {
       <span>
         <span className="font-medium">Use in the summary</span>
         <span className="block text-pretty text-muted-foreground">
-          Added to this person’s summary and the category story the next
-          time they’re written on the Summaries page.
+          Added to this person’s summary and the category story the next time
+          they’re written on the Summaries page.
         </span>
       </span>
     </label>

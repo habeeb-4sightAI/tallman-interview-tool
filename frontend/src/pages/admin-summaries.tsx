@@ -5,6 +5,7 @@ import {
   BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   CopyIcon,
   KeyRoundIcon,
   MessageSquareQuoteIcon,
@@ -34,8 +35,12 @@ import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
 import {
   api,
+  prettyName,
+  prettyPath,
   type AskAnswer,
+  type AskSide,
   type CategorySummaries,
+  type CategoryTree,
   type Overview,
   type RepDetail,
 } from "@/lib/api"
@@ -566,17 +571,37 @@ function Counts({ bs }: { bs: Block[] }) {
   )
 }
 
-/** An answer's first line "Category: X" (asked for by the Answering prompt), its first paragraph, and the rest. */
-function picked(text: string | null) {
-  const m = text ? /^\s*Category:\s*(.+)\n?([\s\S]*)$/.exec(text) : null
-  const category = m ? m[1].trim().replace(/\.$/, "") : null
-  const body = (m ? m[2] : (text ?? "")).trim()
+/** One side of an Ask answer: where it points (the server reads the opening lines), its first paragraph, and the rest. */
+function picked(side: AskSide | null) {
+  const body = side?.text ?? ""
   const cut = body.search(/\n\s*\n/)
   return {
-    category,
+    category: side?.category ?? null,
+    productType: side?.product_type ?? null,
     lead: cut < 0 ? body : body.slice(0, cut).trim(),
     more: cut < 0 ? "" : body.slice(cut).trim(),
   }
+}
+
+/** The question with the customer's words that point to a category marked. */
+function Marked({ text, words }: { text: string; words: string[] }) {
+  if (!words.length) return text
+  const esc = [...words]
+    .sort((a, b) => b.length - a.length)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  const parts = text.split(new RegExp(`(${esc.join("|")})`, "gi"))
+  return parts.map((part, i) =>
+    i % 2 ? (
+      <mark
+        key={i}
+        className="rounded-sm bg-brand/15 [box-decoration-break:clone] px-0.5 text-inherit"
+      >
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  )
 }
 
 function Fold({
@@ -610,6 +635,7 @@ export function AdminSummaries() {
   const c = params.get("c") ?? ""
   const who = params.get("p") ?? ""
   const [o] = useLoad<Overview>("/admin/overview")
+  const [tree] = useLoad<CategoryTree>("/admin/categories")
   const [data, reload] = useLoad<CategorySummaries>(
     c ? `/admin/summaries/${encodeURIComponent(c)}` : null
   )
@@ -617,6 +643,28 @@ export function AdminSummaries() {
   const person = view?.people.find((x) => x.rep_id === who)
   const [notesDirty, setNotesDirty] = useState(false)
   const side = !person && !!view?.people.length
+  // The category picked, whether "c" is the category itself or one of its subcategories.
+  const top = tree?.find(
+    (t) => t.id === c || t.subcategories.some((x) => x.id === c)
+  )
+  const started = new Map((o?.categories ?? []).map((x) => [x.id, x.started]))
+  /** A name, with how many people answered in it quietly on the right. */
+  const option = (id: string, name: string) => {
+    const n = started.get(id)
+    return {
+      value: id,
+      label: (
+        <span className="flex items-center gap-3">
+          <span className="min-w-0 flex-1 truncate">{prettyName(name)}</span>
+          {!!n && (
+            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+              {people(n)}
+            </span>
+          )}
+        </span>
+      ),
+    }
+  }
 
   return (
     <main>
@@ -629,20 +677,38 @@ export function AdminSummaries() {
         </p>
       </header>
 
-      <div className="mt-6 flex flex-wrap items-center gap-3">
-        <Select
-          value={c}
-          onValueChange={(v) => setParams(v ? { c: v } : {})}
-          aria-label="Category"
-          className="w-full sm:w-80"
-          options={[
-            { value: "", label: "Pick a category" },
-            ...(o?.categories ?? []).map((x) => ({
-              value: x.id,
-              label: x.started ? `${x.name} · ${people(x.started)}` : x.name,
-            })),
-          ]}
-        />
+      <div className="mt-6 flex flex-col gap-3">
+        {/* Category, then (when it has them) the whole category or one subcategory: read as a path. */}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Select
+            value={top?.id ?? ""}
+            onValueChange={(v) => setParams(v ? { c: v } : {})}
+            aria-label="Category"
+            className="w-full sm:w-72"
+            options={[
+              { value: "", label: "Pick a category" },
+              ...(tree ?? []).map((x) => option(x.id, x.name)),
+            ]}
+          />
+          {top && top.subcategories.length > 0 && (
+            <>
+              <ChevronRightIcon
+                aria-hidden
+                className="hidden size-4 shrink-0 text-faint sm:block"
+              />
+              <Select
+                value={c}
+                onValueChange={(v) => setParams({ c: v })}
+                aria-label={`Subcategory of ${top.name}`}
+                className="w-full sm:w-72"
+                options={[
+                  { value: top.id, label: "Whole category" },
+                  ...top.subcategories.map((x) => option(x.id, x.name)),
+                ]}
+              />
+            </>
+          )}
+        </div>
         {view && (
           <div className="flex flex-wrap gap-1.5">
             {view.people.length ? (
@@ -1016,7 +1082,7 @@ function StoryCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <SectionTitle
-          title={`${view.name} story`}
+          title={`${prettyPath(view.name)} story`}
           note={
             view.story
               ? `Written ${shortDate(view.story.written_at)} from ${[
@@ -1152,8 +1218,15 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
       ]
     : []
   const [a, b] = sides.map((s) => (s.has && s.category?.toLowerCase()) || "")
-  const verdict = a && b ? (a === b ? "same" : "differ") : null
+  const [ta, tb] = sides.map((s) => s.productType?.toLowerCase() ?? "")
+  const verdict =
+    a && b ? (a !== b ? "differ" : ta !== tb ? "type" : "same") : null
   const name = (cat: string) => (/^none$/i.test(cat) ? "No category" : cat)
+  const path = (s: (typeof sides)[number]) =>
+    [name(s.category!), s.productType].filter(Boolean).join(" › ")
+  const words = answer
+    ? [...(answer.summaries?.words ?? []), ...(answer.stories?.words ?? [])]
+    : []
 
   return (
     <Card
@@ -1187,7 +1260,9 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
             disabled={!view}
             options={[
               { value: "all", label: "Every category" },
-              ...(view ? [{ value: "one", label: `Only ${view.name}` }] : []),
+              ...(view
+                ? [{ value: "one", label: `Only ${prettyPath(view.name)}` }]
+                : []),
             ]}
           />
           <Button
@@ -1205,7 +1280,7 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
         <div className="flex flex-col gap-4">
           <div className="flex flex-col items-start gap-2">
             <p className="rounded-2xl rounded-bl-md bg-muted px-4 py-2.5 text-[15px] text-pretty">
-              “{answer.q}”
+              “<Marked text={answer.q} words={words} />”
             </p>
             {verdict && (
               <span
@@ -1222,8 +1297,10 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
                   <TriangleAlertIcon className="size-4" />
                 )}
                 {verdict === "same"
-                  ? `Both point to ${name(sides[0].category!)}`
-                  : "They point to different places"}
+                  ? `Both point to ${path(sides[0])}`
+                  : verdict === "type"
+                    ? `Both point to ${name(sides[0].category!)}, but to different product types`
+                    : "They point to different places"}
               </span>
             )}
           </div>
@@ -1237,8 +1314,20 @@ function AskCard({ view }: { view: CategorySummaries | null }) {
                 {s.has ? (
                   <>
                     {s.category && (
-                      <div className="font-heading text-2xl leading-tight">
-                        {name(s.category)}
+                      <div className="flex flex-col items-start gap-2">
+                        <div className="font-heading text-2xl leading-tight">
+                          {name(s.category)}
+                        </div>
+                        {s.productType && (
+                          <div className="flex flex-wrap items-center gap-2 text-sm">
+                            <span className="text-muted-foreground">
+                              Product type
+                            </span>
+                            <span className="rounded-full bg-brand/12 px-3 py-1 font-medium text-brand">
+                              {s.productType}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
                     <Prose>{s.lead}</Prose>
@@ -1323,7 +1412,8 @@ function PeopleSection({
                   copy(
                     written
                       .map(
-                        (p) => `${view.name} · ${p.name}\n\n${p.summary!.text}`
+                        (p) =>
+                          `${prettyPath(view.name)} · ${p.name}\n\n${p.summary!.text}`
                       )
                       .join("\n\n---\n\n")
                   )
@@ -1354,7 +1444,7 @@ function PeopleSection({
       </div>
       {view.people.length === 0 && (
         <p className="mt-4 text-muted-foreground">
-          Nobody has answered in {view.name} yet.
+          Nobody has answered in {prettyPath(view.name)} yet.
         </p>
       )}
       <div
@@ -1441,7 +1531,7 @@ function PersonSummary({
         </span>
         <div className="min-w-0 flex-1">
           <h3 className="text-[17px] font-medium tracking-tight">
-            {person.name} in {view.name}
+            {person.name} in {prettyPath(view.name)}
           </h3>
           <span className="text-xs text-muted-foreground tabular-nums">
             {plural(person.answers, "answer")}

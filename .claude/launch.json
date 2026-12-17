@@ -3,10 +3,8 @@
   "configurations": [
     {
       "name": "backend",
-      "runtimeExecutable": "env",
+      "runtimeExecutable": "uv",
       "runtimeArgs": [
-        "MONGODB_URI=mongodb://127.0.0.1:27017",
-        "uv",
         "--directory",
         "backend",
         "run",

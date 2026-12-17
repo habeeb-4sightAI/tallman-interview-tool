@@ -10,9 +10,10 @@ from datetime import UTC, datetime, timedelta
 
 from bson import ObjectId
 
-from . import ai, invites, settings
+from . import ai, invites, logbook, settings
 from . import db as D
-from .interview import _asked_sections, cats_of, part_a_sections, section_of
+from .interview import (_asked_sections, attribute_id, category_tree, cats_of, full_name, full_names, key_attributes,
+                        part_a_sections, section_of)
 from .interview import system_prompt as interview_prompt
 
 log = logging.getLogger("admin")
@@ -92,6 +93,15 @@ def _summary(turns: list[dict], done: set[str]) -> dict:
     }
 
 
+async def _listed(used: set) -> tuple[list[dict], dict[str, str]]:
+    """The categories admin screens list, by full name: every category, and the subcategories in `used` (those with
+    answers, say: listing all of them would bury the rest). And every category id's full name."""
+    tree = await category_tree()
+    names = full_names(tree)
+    return [c | {"name": names[c["_id"]]} for top in tree for c in (top, *top["subs"])
+            if "subs" in c or c["_id"] in used], names
+
+
 async def stats(scope: str) -> dict | None:
     """The overview's breakdown. scope "" = one row per category; "general" = the general
     interview by section; a category id = that category by question. Both of the latter
@@ -103,7 +113,7 @@ async def stats(scope: str) -> dict | None:
         turns = await D.db.turns.find({"category_id": {"$ne": None}}, proj).to_list()
         confs = await D.db.confirmations.find({"category_id": {"$ne": None}}, {"rep_id": 1, "category_id": 1}).to_list()
         rows = []
-        for c in await D.db.categories.find().sort("name", 1).to_list():
+        for c in sorted((await _listed({t["category_id"] for t in turns}))[0], key=lambda c: c["name"].lower()):
             mine = [t for t in turns if t["category_id"] == c["_id"]]
             done = {x["rep_id"] for x in confs if x["category_id"] == c["_id"]}
             rows.append({"id": c["_id"], "name": c["name"], **_summary(mine, done)})
@@ -112,10 +122,10 @@ async def stats(scope: str) -> dict | None:
     if scope == "general":
         cid, label = None, "General interview"
     else:
-        cat = await D.db.categories.find_one({"_id": scope})
-        if not cat:
+        label = await full_name(scope)
+        if not label:
             return None
-        cid, label = scope, cat["name"]
+        cid = scope
     turns = await D.db.turns.find({"category_id": cid}, proj).to_list()
     confs = await D.db.confirmations.find({"category_id": cid}, {"rep_id": 1, "section": 1}).to_list()
 
@@ -137,9 +147,11 @@ async def stats(scope: str) -> dict | None:
         done = {x["rep_id"] for x in confs}
         texts = {q["question_id"]: q["text"] async for q in D.db.questions.find(
             {"question_id": {"$regex": "^C"}}, {"question_id": 1, "text": 1, "active": 1}).sort("active", 1)}
+        texts |= {attribute_id(a): f"Key attribute: {a}"
+                  for a in key_attributes(await D.db.categories.find_one({"_id": cid}, {"key_attributes": 1}))}
         qids = sorted({t["question_id"] for t in turns if t["turn_type"] == "main"},
                       key=lambda q: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", q)])
-        parts = [{"id": q, "name": texts.get(q, q),
+        parts = [{"id": q, "name": texts.get(q) or (f"Anything else ({q[2:]})" if q.startswith("C+") else q),
                   **_summary([t for t in turns if t["question_id"] == q], set())} for q in qids]
         progress, total = {}, None
 
@@ -158,7 +170,7 @@ async def overview() -> dict:
     reps = await D.db.reps.find().sort("created_at", 1).to_list()
     turns = await D.db.turns.find({}, {"question_text": 0, "answer_text": 0, "stt_text": 0}).to_list()
     confs = await D.db.confirmations.find({}, {"rep_id": 1, "section": 1, "category_id": 1}).to_list()
-    cats = await D.db.categories.find().sort("_id", 1).to_list()
+    cats, _ = await _listed({t["category_id"] for t in turns})
     threads = _thread_words(turns)
     part_a = len(await _asked_sections())
 
@@ -196,7 +208,7 @@ async def overview() -> dict:
         "part_a": part_a,
         # Coverage: how many people have started and finished each category.
         "categories": [{
-            "id": c["_id"], "name": c["name"],
+            "id": c["_id"], "name": c["name"], "parent_id": c.get("parent_id"),
             "started": len({t["rep_id"] for t in turns if t["turn_type"] == "main" and t["category_id"] == c["_id"]}),
             "done": len({x["rep_id"] for x in confs if x["category_id"] == c["_id"]}),
             "answers": sum(t["category_id"] == c["_id"] for t in answered),
@@ -213,7 +225,7 @@ async def overview() -> dict:
 
 async def add_categories(names: list[str]) -> int:
     existing = await D.db.categories.find().to_list()
-    have = {c["name"].lower() for c in existing}
+    have = {c["name"].lower() for c in existing if not c.get("parent_id")}
     # Number from the highest id, not the count: a removed category leaves a gap.
     n = max((int(c["_id"].rsplit("_", 1)[1]) for c in existing if re.fullmatch(r"cat_\d+", c["_id"])), default=0)
     fresh = []
@@ -273,35 +285,90 @@ async def remove_rep(rep_id: str) -> dict | None:
 
 async def rename_category(category_id: str, name: str) -> tuple[int, str] | None:
     """Returns None when saved, else (HTTP status, message)."""
-    if not await D.db.categories.find_one({"_id": category_id}):
+    cat = await D.db.categories.find_one({"_id": category_id})
+    if not cat:
         return 404, "Not found"
     name = name.strip()
     if not name:
         return 400, "Name can’t be empty"
-    others = await D.db.categories.find({"_id": {"$ne": category_id}}, {"name": 1}).to_list()
+    # A name clashes only with its siblings: two categories can each have "Accessories".
+    others = await D.db.categories.find({"_id": {"$ne": category_id}, "parent_id": cat.get("parent_id")},
+                                        {"name": 1}).to_list()
     if any(c["name"].lower() == name.lower() for c in others):
-        return 409, "Another category already has that name"
+        return 409, ("Another subcategory here already has that name" if cat.get("parent_id")
+                     else "Another category already has that name")
     await D.db.categories.update_one({"_id": category_id}, {"$set": {"name": name}})
     return None
 
 
-async def remove_category(category_id: str) -> dict | None:
+async def remove_category(category_id: str) -> dict | tuple[int, str] | None:
+    """Removes the category, its subcategories, and everything recorded in any of them. A subcategory with answers
+    must be removed on its own first (its own typed confirmation and download): (409, message). None if not found."""
     if not await D.db.categories.find_one({"_id": category_id}):
         return None
-    sessions = await D.db.sessions.distinct("_id", {"category_id": category_id})
-    out = await _purge({"category_id": category_id}, {"metadata.session_id": {"$in": sessions}})
-    # Questions only this category asked go with it; ones shared with other categories just drop it.
+    subs = await D.db.categories.find({"parent_id": category_id}, {"name": 1}).to_list()
+    if used := [x["name"] for x in subs if await D.db.turns.find_one({"category_id": x["_id"]}, {"_id": 1})]:
+        return 409, f"People have answered in {', '.join(used)}. Remove {'that subcategory' if len(used) == 1 else 'those subcategories'} first."
+    ids = [category_id, *(x["_id"] for x in subs)]
+    sessions = await D.db.sessions.distinct("_id", {"category_id": {"$in": ids}})
+    out = await _purge({"category_id": {"$in": ids}}, {"metadata.session_id": {"$in": sessions}})
+    # Questions only these categories asked go with them; ones shared with other categories just drop them.
     for q in await D.db.questions.find({"section": "C"}).to_list():
         cids = cats_of(q)
-        if category_id not in cids:
+        if not set(ids) & set(cids):
             continue
-        if cids == [category_id]:
+        left = [c for c in cids if c not in ids]
+        if not left:
             await D.db.questions.delete_one({"_id": q["_id"]})
         else:
             await D.db.questions.update_one({"_id": q["_id"]}, {
-                "$set": {"category_ids": [c for c in cids if c != category_id]}, "$unset": {"category_id": ""}})
-    await D.db.categories.delete_one({"_id": category_id})
+                "$set": {"category_ids": left}, "$unset": {"category_id": ""}})
+    await D.db.categories.delete_many({"_id": {"$in": ids}})
     return out
+
+
+async def category_list() -> list[dict]:
+    """With each subcategory's answers and how many people gave them, for its remove confirmation."""
+    used: dict[str, dict] = {}
+    async for t in D.db.turns.find({"category_id": {"$regex": r"^sub_"}, "answer_status": "answered"},
+                                   {"category_id": 1, "rep_id": 1}):
+        u = used.setdefault(t["category_id"], {"answers": 0, "people": set()})
+        u["answers"] += 1
+        u["people"].add(t["rep_id"])
+    return [{"id": c["_id"], "name": c["name"],
+             "subcategories": [{"id": x["_id"], "name": x["name"], "interview": bool(x.get("interview")),
+                                "key_attributes": x.get("key_attributes") or "", "notes": x.get("notes") or "",
+                                "answers": (u := used.get(x["_id"], {})).get("answers", 0), "people": len(u.get("people", ()))}
+                               for x in c["subs"]]}
+            for c in await category_tree()]
+
+
+async def add_subcategories(category_id: str, names: list[str]) -> int | None:
+    """New subcategories go last, not interviewed until ticked. None if there is no such top-level category."""
+    if not await D.db.categories.find_one({"_id": category_id, "parent_id": None}):
+        return None
+    sibs = await D.db.categories.find({"parent_id": category_id}, {"name": 1, "order": 1}).to_list()
+    have = {x["name"].lower() for x in sibs}
+    order = max((x.get("order", 0) for x in sibs), default=0)
+    n = max((int(x["_id"][4:]) for x in await D.db.categories.find({"_id": {"$regex": r"^sub_\d+$"}}, {"_id": 1}).to_list()),
+            default=0)
+    fresh = []
+    for name in dict.fromkeys(x.strip() for x in names if x.strip()):
+        if name.lower() not in have:
+            n, order = n + 1, order + 1
+            fresh.append({"_id": f"sub_{n:04d}", "name": name, "parent_id": category_id, "order": order,
+                          "interview": False, "key_attributes": "", "notes": ""})
+            have.add(name.lower())
+    if fresh:
+        await D.db.categories.insert_many(fresh)
+    return len(fresh)
+
+
+async def edit_subcategory(category_id: str, interview: bool, key_attributes: str, notes: str) -> bool:
+    res = await D.db.categories.update_one(
+        {"_id": category_id, "parent_id": {"$ne": None}},
+        {"$set": {"interview": interview, "key_attributes": key_attributes.strip(), "notes": notes.strip()}})
+    return bool(res.matched_count)
 
 
 def _turn_out(t: dict, lengths: dict[str, int | None] | None = None) -> dict:
@@ -327,7 +394,7 @@ async def rep_detail(rep_id: str) -> dict | None:
     sessions = await D.db.sessions.find({"rep_id": rep_id}).sort("started_at", -1).to_list()
     turns = await D.db.turns.find({"rep_id": rep_id}).sort("answered_at", 1).to_list()
     confs = await D.db.confirmations.find({"rep_id": rep_id}).to_list()
-    cat_name = {c["_id"]: c["name"] for c in await D.db.categories.find().to_list()}
+    cat_name = full_names(await category_tree())
     sec_title = {x["id"]: x["title"] for x in await part_a_sections()}
     lengths = await _audio_lengths(turns)
     return {
@@ -382,8 +449,7 @@ async def compare(question_id: str, category_id: str | None) -> list[dict]:
 
 async def question_bank() -> dict:
     docs = await D.db.questions.find().sort("version", 1).to_list()
-    cats = await D.db.categories.find().sort("_id", 1).to_list()
-    cat_name = {c["_id"]: c["name"] for c in cats}
+    cats, cat_name = await _listed({c for q in docs for c in cats_of(q)})
     secs = [{**x, "part": "A"} for x in await part_a_sections()] + [{"id": "C", "part": "B", "title": "Category questions"}]
     # Distinct people with any turn on each question, any version.
     cur = await D.db.turns.aggregate([
@@ -695,8 +761,18 @@ async def summaries(category_id: str) -> dict | None:
         stale = ((latest is not None and (through is None or latest > through)) or set(st["rep_ids"]) - set(last)
                  or st["research"] != (cat.get("research") or ""))
         story = {"text": st["text"], "written_at": st["written_at"], "stale": bool(stale), "edited_at": st.get("edited_at")}
-    return {"id": category_id, "name": cat["name"], "people": people,
+    return {"id": category_id, "name": await full_name(category_id), "people": people,
             "research": cat.get("research") or "", "story": story}
+
+
+def one_keywords_line(text: str) -> str:
+    """A summary ends with one "Keywords:" line: two or more are merged into one at the end, each term once."""
+    lines = text.splitlines()
+    kw = [i for i, line in enumerate(lines) if line.strip().lower().startswith("keywords:")]
+    if len(kw) < 2:
+        return text
+    terms = dict.fromkeys(t.strip() for i in kw for t in lines[i].split(":", 1)[1].split(",") if t.strip())
+    return "\n".join(x for i, x in enumerate(lines) if i not in kw).rstrip() + "\n\nKeywords: " + ", ".join(terms)
 
 
 async def write_summaries(category_id: str, redo: bool) -> dict | None:
@@ -713,7 +789,9 @@ async def write_summaries(category_id: str, redo: bool) -> dict | None:
         turns = await _conversation(p["rep_id"], category_id)
         confs = await _corrections({"rep_id": p["rep_id"], "category_id": category_id})
         try:
-            text = await ai.write(system, f"Product category: {view['name']}\n\n{_transcript(turns, confs)}", model=model)
+            text = one_keywords_line(
+                await ai.write(system, f"Product category: {view['name']}\n\n{_transcript(turns, confs)}", model=model,
+                         purpose="summary"))
         except Exception as e:  # noqa: BLE001
             log.warning("summary for %s in %s failed: %s", p["rep_id"], category_id, e)
             return False
@@ -766,16 +844,22 @@ async def write_story(category_id: str) -> tuple[int, str] | None:
         f"Team member {i}:\n{_transcript([t for t in turns if t['rep_id'] == r], [c for c in confs if c['rep_id'] == r])}"
         for i, r in enumerate(reps, 1))
     # The real category names, so "When it's not this category" points at one that exists (never a made-up name).
-    others = await D.db.categories.find({"_id": {"$ne": category_id}}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
-    user = (f"Category: {cat['name']}\nProduct types: {', '.join(cat.get('subcategories') or []) or '(none listed)'}\n\n"
+    tree = await category_tree()
+    names = full_names(tree)
+    mine = next((c["subs"] for c in tree if c["_id"] == category_id), [])
+    # From Tallman's key attributes sheet: the questions asked to pick a product here, in order.
+    sheet = "".join(f"\n{label}: {cat[k]}" for k, label in (("key_attributes", "Key attributes, in the order they are asked"),
+                                                             ("notes", "Notes")) if cat.get(k))
+    user = (f"Category: {names[category_id]}\nProduct types: {', '.join(x['name'] for x in mine) or '(none listed)'}{sheet}\n\n"
             f"Interview answers:\n{answers or '(none yet)'}\n\nResearch notes:\n{research or '(none)'}\n\n"
             "Tallman's other categories. Under \"When it's not this category\", name the category it belongs to "
             "exactly as written here, or write \"Not sure\" when none fits:\n"
-            + "\n".join(f"- {c['name']}: {', '.join(c.get('subcategories') or []) or '(no product types listed)'}" for c in others))
+            + "\n".join(f"- {c['name']}: {', '.join(x['name'] for x in c['subs']) or '(no product types listed)'}"
+                        for c in tree if c["_id"] != category_id))
     system, version = await interview_prompt("story")
     model = (await settings.load())["model.summary"]
     try:
-        text = await ai.write(system, user, model=model)
+        text = await ai.write(system, user, model=model, purpose="story")
     except Exception as e:  # noqa: BLE001
         log.warning("story for %s failed: %s", category_id, e)
         return 502, "The AI didn’t write the story. Try again."
@@ -788,34 +872,104 @@ async def write_story(category_id: str) -> tuple[int, str] | None:
     return None
 
 
+def picked(text: str, question: str) -> dict:
+    """An Ask answer's opening lines as fields: the category, the product type (a subcategory), and the customer's words
+    that point there (only words really in the question). "text" is the answer after those lines."""
+    head: dict[str, str] = {}
+    lines = text.strip().splitlines()
+    while lines and (m := re.match(r"\s*\**(category|product type|words)\**:\s*(.*)$", lines[0], re.IGNORECASE)):
+        head[m[1].lower()] = m[2].strip().rstrip(".").strip()
+        lines.pop(0)
+
+    def given(v: str | None) -> str | None:
+        return None if not v or v.lower() in ("none", "n/a", "-") else v
+
+    cat, kind = head.get("category"), given(head.get("product type"))
+    if cat and " › " in cat:  # a subcategory with notes of its own is named in full
+        cat, _, sub = cat.partition(" › ")
+        kind = kind or sub
+    if kind and cat and kind.lower().startswith(cat.lower() + " › "):
+        kind = kind[len(cat) + 3:]
+    words = [w for w in (x.strip().strip("\"“”'") for x in (given(head.get("words")) or "").split("|"))
+             if w and w.lower() in question.lower()]
+    return {"category": cat, "product_type": kind, "words": list(dict.fromkeys(words)), "text": "\n".join(lines).strip()}
+
+
 async def ask(question: str, category_id: str | None) -> dict | None:
     """The same question answered twice, from the people's summaries and from the category stories, each
-    alongside every category's name and product types. A side with no notes in scope is None; None when neither has any."""
+    alongside every category's name and product types. A side with no notes in scope is None; None when neither has any.
+    Each side: {"category", "product_type", "words", "text"} (see picked)."""
     q = {"category_id": category_id} if category_id else {}
     sums = await D.db.summaries.find(q).sort([("category_id", 1), ("rep_id", 1)]).to_list()
     stories = await D.db.stories.find(q).to_list()
     if not sums and not stories:
         return None
     names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
-    cats = await D.db.categories.find({}, {"name": 1, "subcategories": 1}).sort("_id", 1).to_list()
+    tree = await category_tree()
+    cat_name = full_names(tree)
     system, _ = await interview_prompt("ask")
     model = (await settings.load())["model.summary"]
 
     def knowledge(notes: dict[str, list[str]]) -> str:
         # ponytail: every note goes in one message; pick the relevant ones first once there are hundreds.
+        # Every category with its product types; a subcategory only when it has notes of its own.
         return "\n\n---\n\n".join("\n".join(
-            [f"Category: {c['name']}", f"Product types: {', '.join(c.get('subcategories') or []) or '(none listed)'}"]
-            + notes.get(c["_id"], [])) for c in cats)
+            [f"Category: {cat_name[c['_id']]}"]
+            + ([f"Product types: {', '.join(x['name'] for x in c['subs']) or '(none listed)'}"] if "subs" in c else [])
+            + notes.get(c["_id"], []))
+            for c in [y for top in tree for y in (top, *top["subs"])] if "subs" in c or c["_id"] in notes)
 
-    async def answer(notes: dict[str, list[str]]) -> str:
-        return await ai.write(system, f"Knowledge:\n\n{knowledge(notes)}\n\n---\n\nQuestion: {question}", model=model)
+    async def answer(notes: dict[str, list[str]]) -> dict:
+        text = await ai.write(system, f"Knowledge:\n\n{knowledge(notes)}\n\n---\n\nQuestion: {question}",
+                              model=model, purpose="ask")
+        return picked(text, question)
 
     by_sum: dict[str, list[str]] = {}
     for x in sums:
         by_sum.setdefault(x["category_id"], []).append(f"Summary by {names.get(x['rep_id'], 'Removed person')}:\n{x['text']}")
     by_story = {x["_id"]: [f"Category story:\n{x['text']}"] for x in stories}
     a, b = await asyncio.gather(answer(by_sum) if sums else asyncio.sleep(0), answer(by_story) if stories else asyncio.sleep(0))
+    logbook.note(**{side: {k: x[k] for k in ("category", "product_type")} for side, x in (("summaries", a), ("stories", b)) if x})
     return {"summaries": a, "stories": b}
+
+
+# ── Activity: AI usage and the audit log ────────────────────
+
+
+async def activity(days: int) -> dict:
+    """AI usage by purpose over the last `days` days (calls, failures, tokens, cost, time) and the latest 300 changes,
+    each with who made it."""
+    since = D.now() - timedelta(days=days)
+    cur = await D.db.usage.aggregate([
+        {"$match": {"at": {"$gte": since}}},
+        {"$group": {
+            "_id": "$purpose",
+            "calls": {"$sum": 1},
+            "failed": {"$sum": {"$cond": [{"$ifNull": ["$error", False]}, 1, 0]}},
+            "tokens_in": {"$sum": {"$ifNull": ["$tokens_in", 0]}},
+            "tokens_out": {"$sum": {"$ifNull": ["$tokens_out", 0]}},
+            "cost": {"$sum": {"$ifNull": ["$cost", 0]}},
+            "priced": {"$sum": {"$cond": [{"$isNumber": "$cost"}, 1, 0]}},  # calls OpenRouter gave a cost for
+            "ms": {"$avg": "$ms"},
+            "models": {"$addToSet": "$model"},
+        }},
+        {"$sort": {"cost": -1, "calls": -1}},
+    ])
+    usage = [{"purpose": u.pop("_id"), **u, "ms": round(u["ms"] or 0)} for u in await cur.to_list()]
+    errors = await D.db.usage.find({"at": {"$gte": since}, "error": {"$ne": None}},
+                                   {"_id": 0, "at": 1, "purpose": 1, "model": 1, "error": 1, "actor": 1}
+                                   ).sort("at", -1).limit(20).to_list()
+    changes = await D.db.audit.find({}, {"_id": 0}).sort("at", -1).limit(300).to_list()
+    names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
+
+    def named(x: dict) -> dict:
+        """The record with its actor replaced by a name."""
+        actor = x.pop("actor", None)
+        x["who"] = ("Not signed in" if not actor else "Admin" if actor["type"] == "admin"
+                    else names.get(actor.get("id"), "Removed person"))
+        return x
+
+    return {"days": days, "usage": usage, "errors": [named(e) for e in errors], "changes": [named(c) for c in changes]}
 
 
 # ── Export ───────────────────────────────────────────────────
@@ -837,12 +991,12 @@ async def export_rows(category_id: str | None, question_id: str | None, rep_id: 
     if question_id:
         q["question_id"] = (
             {"$regex": rf"^{question_id}\."} if re.fullmatch(r"G\d+", question_id)
-            else {"$regex": r"^C\d+$"} if question_id == "C"
+            else {"$regex": r"^C"} if question_id == "C"  # with CK... (key attributes) and C+1 (anything else)
             else question_id
         )
     turns = await D.db.turns.find(q).sort([("rep_id", 1), ("answered_at", 1)]).to_list()
     rep_name = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
-    cat_name = {c["_id"]: c["name"] for c in await D.db.categories.find().to_list()}
+    cat_name = full_names(await category_tree())
     return [
         {
             "turn_id": t["_id"],

@@ -12,6 +12,8 @@ import {
   AdminShell,
 } from "@/pages/admin"
 import { AdminPrompt, AdminQuestions } from "@/pages/admin-questions"
+import { AdminActivity } from "@/pages/admin-activity"
+import { AdminCategories } from "@/pages/admin-categories"
 import { AdminSettings } from "@/pages/admin-settings"
 import { AdminSummaries } from "@/pages/admin-summaries"
 import { SetPasswordPage, SignInPage } from "@/pages/auth"
@@ -34,9 +36,11 @@ createRoot(document.getElementById("root")!).render(
               <Route path="rep/:repId" element={<AdminRep />} />
               <Route path="compare" element={<AdminCompare />} />
               <Route path="questions" element={<AdminQuestions />} />
+              <Route path="categories" element={<AdminCategories />} />
               <Route path="summaries" element={<AdminSummaries />} />
               <Route path="prompt" element={<AdminPrompt />} />
               <Route path="settings" element={<AdminSettings />} />
+              <Route path="activity" element={<AdminActivity />} />
             </Route>
             <Route
               path="*"
