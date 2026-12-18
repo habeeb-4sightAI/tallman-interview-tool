@@ -93,7 +93,7 @@ export type SessionView = {
   first_name: string
   subcategories: string[]
   /** Every main question of this part, in asking order, worded as asked. Missing from older servers. */
-  questions?: { id: string; text: string }[]
+  questions?: { id: string; text: string; attribute?: string }[]
   /** The category a subcategory sits in; null otherwise. Missing from older servers. */
   parent?: string | null
   messages: ChatMessage[]

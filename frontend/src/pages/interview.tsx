@@ -6,7 +6,6 @@ import {
   AudioLinesIcon,
   CheckIcon,
   ChevronLeftIcon,
-  CircleHelpIcon,
   ListChecksIcon,
   MinusIcon,
   MicIcon,
@@ -401,7 +400,7 @@ function Interview({ view }: { view: SessionView }) {
         <div className="flex min-h-0 flex-1">
           {/* Where they are in this part: every question, its follow-ups, and what's done. */}
           {steps.length > 0 && (
-            <aside className="hidden w-72 shrink-0 [scrollbar-width:thin] overflow-y-auto px-4 pt-8 pb-10 lg:block xl:w-80">
+            <aside className="hidden w-80 shrink-0 [scrollbar-width:thin] overflow-y-auto border-r border-border/60 px-4 pt-8 pb-10 lg:block">
               <QuestionList steps={steps} />
             </aside>
           )}
@@ -552,7 +551,15 @@ function Interview({ view }: { view: SessionView }) {
           </div>
         </div>
         <Dialog open={listOpen} onOpenChange={setListOpen}>
-          <DialogContent className="max-h-[80dvh] overflow-y-auto p-3 pt-4 sm:max-w-md">
+          <DialogContent
+            className="max-h-[80dvh] overflow-y-auto p-3 pt-4 sm:max-w-md"
+            // Focus (and so show) the question on screen now, not the first one.
+            initialFocus={() =>
+              document.querySelector<HTMLElement>(
+                '[role="dialog"] [aria-current="step"]'
+              )
+            }
+          >
             <DialogTitle className="sr-only">
               Questions in this part
             </DialogTitle>
@@ -600,7 +607,11 @@ function Interview({ view }: { view: SessionView }) {
 type StepState = "done" | "skipped" | "dont_know" | "current" | "todo"
 type Step = {
   id: string
-  text: string
+  /** What the list shows: the question, a key attribute's name, or "Anything else?". */
+  label: string
+  kind: "question" | "attribute" | "closing"
+  /** Its number in "Question n of N"; "anything else?" rounds have none. */
+  n?: number
   state: StepState
   /** Where it was asked in the chat, to scroll back to. */
   at?: string
@@ -612,12 +623,22 @@ type Step = {
  * conversation (every sitting) so it changes with each answer. "Anything else?" rounds join at the end.
  */
 function buildSteps(
-  questions: { id: string; text: string }[],
+  questions: { id: string; text: string; attribute?: string }[],
   messages: ChatMessage[],
   live: boolean
 ): Step[] {
   const steps = new Map<string, Step>(
-    questions.map((q) => [q.id, { ...q, state: "todo", follow: [] }])
+    questions.map((q, i) => [
+      q.id,
+      {
+        id: q.id,
+        label: q.attribute ?? q.text,
+        kind: q.attribute ? "attribute" : "question",
+        n: i + 1,
+        state: "todo",
+        follow: [],
+      },
+    ])
   )
   messages.forEach((m, i) => {
     const md = m.metadata
@@ -640,7 +661,14 @@ function buildSteps(
     const text = md.question ?? textOf(m)
     let step = steps.get(md.question_id)
     if (!step) {
-      step = { id: md.question_id, text, state: "todo", follow: [] }
+      // An "anything else?" round, or a question no longer in the list.
+      step = {
+        id: md.question_id,
+        label: md.closing ? "Anything else?" : text,
+        kind: md.closing ? "closing" : "question",
+        state: "todo",
+        follow: [],
+      }
       steps.set(md.question_id, step)
     }
     if (md.turn_type === "follow_up" || md.turn_type === "more_detail")
@@ -653,23 +681,36 @@ function buildSteps(
   return [...steps.values()]
 }
 
+const GROUPS: { kind: Step["kind"]; title?: string }[] = [
+  { kind: "question" },
+  { kind: "attribute", title: "Key attributes" },
+  { kind: "closing", title: "Before we finish" },
+]
+
+/** Where they are in this part: one timeline of its questions, the one on screen lifted out, follow-ups under each. */
 function QuestionList({
   steps,
   onPick,
 }: {
   steps: Step[]
+  /** Set in the phone pop-up: picking a question closes it. */
   onPick?: () => void
 }) {
   const { scrollToMessage } = useMessageScroller()
   // Keep the question on screen now in view as the list grows.
   const hereRef = useRef<HTMLLIElement>(null)
-  const hereKey = steps.find(
-    (s) => s.state === "current" || s.follow.some((f) => f.state === "current")
-  )?.id
+  const isHere = (s: Step) =>
+    s.state === "current" || s.follow.some((f) => f.state === "current")
+  const hereKey = steps.find(isHere)?.id
   useEffect(() => {
-    hereRef.current?.scrollIntoView({ block: "nearest" })
+    // A frame later: the phone pop-up is still being laid out when the list mounts.
+    const id = requestAnimationFrame(() =>
+      hereRef.current?.scrollIntoView({ block: "nearest" })
+    )
+    return () => cancelAnimationFrame(id)
   }, [hereKey])
-  const done = steps.filter(
+  const numbered = steps.filter((s) => s.n)
+  const done = numbered.filter(
     (s) => s.state !== "todo" && s.state !== "current"
   ).length
   const go = (at?: string) => {
@@ -680,118 +721,163 @@ function QuestionList({
     onPick() // the pop-up closes first: scrolling during its close animation lands short
     setTimeout(jump, 200)
   }
+
   return (
-    <nav aria-label="Questions in this part" className="flex flex-col gap-3">
+    // min-w-0: inside the pop-up's grid the list would otherwise grow to its longest line instead of wrapping.
+    <nav aria-label="Questions in this part" className="min-w-0">
       {/* In the phone pop-up, the count stays clear of the close button. */}
       <div
         className={cn(
-          "flex items-baseline justify-between gap-3 px-2",
+          "flex items-baseline justify-between gap-3 px-3 pb-3",
           onPick && "pr-10"
         )}
       >
-        <h2 className="font-heading text-xl">Questions</h2>
+        <h2 className="font-heading text-xl tracking-[-0.01em]">Questions</h2>
         <span className="text-xs text-muted-foreground tabular-nums">
-          {done} of {steps.length} done
+          {done} of {numbered.length} done
         </span>
       </div>
-      <ol className="flex flex-col gap-0.5">
-        {steps.map((s) => {
-          const here =
-            s.state === "current" || s.follow.some((f) => f.state === "current")
-          return (
-            <li key={s.id} ref={here ? hereRef : undefined}>
-              <button
-                type="button"
-                onClick={() => go(s.at)}
-                disabled={!s.at}
-                aria-current={here ? "step" : undefined}
-                className={cn(
-                  "flex w-full items-start gap-3 rounded-xl px-2 py-2 text-left transition-colors duration-150 enabled:hover:bg-muted/70 disabled:cursor-default",
-                  here && "bg-muted/70"
-                )}
-              >
-                <StepMark state={s.state} />
-                <span
-                  className={cn(
-                    "line-clamp-3 min-w-0 flex-1 text-sm leading-snug text-pretty",
-                    s.state === "todo" && "text-muted-foreground",
-                    here && "font-medium"
-                  )}
-                >
-                  {s.text}
-                </span>
-              </button>
-              {s.follow.length > 0 && (
-                <ol className="mt-0.5 mb-1.5 ml-[1.0625rem] flex flex-col border-l border-border pl-2">
-                  {s.follow.map((f) => (
-                    <li key={f.at}>
-                      <button
-                        type="button"
-                        onClick={() => go(f.at)}
-                        aria-current={
-                          f.state === "current" ? "step" : undefined
-                        }
-                        className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors duration-150 hover:bg-muted/70"
+      {GROUPS.map(({ kind, title }) => {
+        const group = steps.filter((s) => s.kind === kind)
+        if (!group.length) return null
+        return (
+          <div key={kind}>
+            {title && (
+              <h3 className="px-3 pt-5 pb-1.5 text-xs font-medium text-muted-foreground">
+                {title}
+              </h3>
+            )}
+            <ol className="flex flex-col gap-0.5">
+              {group.map((s, i) => {
+                const here = isHere(s)
+                const finished = s.state !== "todo" && s.state !== "current"
+                return (
+                  <li
+                    key={s.id}
+                    ref={here ? hereRef : undefined}
+                    className={cn(
+                      "relative rounded-2xl transition-[background-color,box-shadow] duration-200",
+                      here && (onPick ? "bg-muted/70" : "bg-card shadow-card")
+                    )}
+                  >
+                    {/* The line to the next question: green once this one is behind them. */}
+                    {i < group.length - 1 && (
+                      <span
+                        aria-hidden
+                        className={cn(
+                          "absolute top-9 -bottom-3 left-[23.5px] w-px",
+                          finished ? "bg-ok/40" : "bg-border"
+                        )}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => go(s.at)}
+                      disabled={!s.at}
+                      aria-current={here ? "step" : undefined}
+                      className={cn(
+                        "flex min-h-11 w-full items-start gap-3 rounded-2xl px-3 py-2 text-left transition-[background-color] duration-150 disabled:cursor-default",
+                        !here && "enabled:hover:bg-muted/60"
+                      )}
+                    >
+                      <StepNode step={s} />
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 pt-0.5 text-[13.5px] leading-snug text-pretty",
+                          s.kind === "question" ? "line-clamp-2" : "truncate",
+                          here
+                            ? "font-medium text-foreground"
+                            : s.state === "done"
+                              ? "text-foreground/80"
+                              : "text-muted-foreground"
+                        )}
+                        title={s.label}
                       >
-                        <StepMark state={f.state} small />
-                        <span
-                          className={cn(
-                            "line-clamp-2 min-w-0 flex-1 text-xs leading-snug text-pretty text-muted-foreground",
-                            f.state === "current" &&
-                              "font-medium text-foreground"
-                          )}
-                        >
-                          {f.text}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </li>
-          )
-        })}
-      </ol>
+                        {s.label}
+                      </span>
+                    </button>
+                    {s.follow.length > 0 && (
+                      <ul className="flex flex-col gap-1 pr-3 pb-2.5 pl-[3.25rem]">
+                        {s.follow.map((f) => (
+                          <li
+                            key={f.at}
+                            title={f.text}
+                            className={cn(
+                              "flex items-center gap-2 text-xs",
+                              f.state === "current"
+                                ? "font-medium text-foreground"
+                                : "text-muted-foreground"
+                            )}
+                          >
+                            <span
+                              aria-hidden
+                              className={cn(
+                                "size-1.5 shrink-0 rounded-full",
+                                f.state === "current"
+                                  ? "bg-brand"
+                                  : f.state === "done"
+                                    ? "bg-ok/60"
+                                    : "bg-border"
+                              )}
+                            />
+                            <span className="truncate">{f.text}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                )
+              })}
+            </ol>
+          </div>
+        )
+      })}
     </nav>
   )
 }
 
-/** Done (tick), on screen now (red dot), skipped (dash), didn't know (?), or still to come (empty ring). */
-function StepMark({ state, small }: { state: StepState; small?: boolean }) {
-  const box = cn(
-    "grid shrink-0 place-items-center rounded-full",
-    small ? "mt-px size-3.5" : "mt-px size-[18px]"
-  )
-  const icon = small ? "size-2.5" : "size-3"
+/** Done (tick), on screen now (red, with its number), skipped (dash), didn't know (?), or still to come (numbered ring). */
+function StepNode({ step }: { step: Step }) {
   const label = {
     done: "Answered",
     current: "On screen now",
     skipped: "Skipped",
     dont_know: "Didn’t know",
     todo: "Not asked yet",
-  }[state]
+  }[step.state]
+  // A question without a number ("anything else?") gets a dot instead.
+  const mark = step.n ?? (
+    <span
+      className={cn(
+        "size-1.5 rounded-full",
+        step.state === "current" ? "bg-white" : "bg-border"
+      )}
+    />
+  )
   return (
     <span
       role="img"
       aria-label={label}
       className={cn(
-        box,
+        "relative z-[1] grid size-6 shrink-0 place-items-center rounded-full text-[11px] font-medium tabular-nums",
         {
-          done: "bg-ok/15 text-ok",
-          current: "ring-2 ring-brand/25",
+          done: "bg-ok-soft text-ok",
+          current:
+            "bg-brand text-white shadow-[0_0_0_4px_color-mix(in_oklch,var(--brand)_14%,transparent)]",
           skipped: "bg-muted text-muted-foreground",
           dont_know: "bg-muted text-muted-foreground",
-          todo: "ring-1 ring-border ring-inset",
-        }[state]
+          todo: "bg-background text-muted-foreground ring-1 ring-border ring-inset",
+        }[step.state]
       )}
     >
-      {state === "done" && <CheckIcon className={icon} strokeWidth={3} />}
-      {state === "current" && (
-        <span className="size-1/2 rounded-full bg-brand" />
-      )}
-      {state === "skipped" && <MinusIcon className={icon} strokeWidth={3} />}
-      {state === "dont_know" && (
-        <CircleHelpIcon className={icon} strokeWidth={2.5} />
+      {step.state === "done" ? (
+        <CheckIcon className="size-3.5" strokeWidth={2.75} />
+      ) : step.state === "skipped" ? (
+        <MinusIcon className="size-3.5" strokeWidth={2.75} />
+      ) : step.state === "dont_know" ? (
+        "?"
+      ) : (
+        mark
       )}
     </span>
   )

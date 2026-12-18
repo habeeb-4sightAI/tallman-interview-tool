@@ -155,7 +155,7 @@ async def section_questions(section: str, category_id: str | None = None) -> lis
             + [q for q in qs if category_id and category_id in cats_of(q)]
             # Not in the question bank: built from the sheet, so an edited attribute is asked as written.
             + [{"question_id": attribute_id(a), "version": 1, "section": "C", "text": fill(ask, attribute=a),
-                "optional": False, "short_ok": False} for a in attrs])
+                "optional": False, "short_ok": False, "attribute": a} for a in attrs])
 
 
 async def system_prompt(name: str = "interviewer") -> tuple[str, int | None]:
@@ -685,7 +685,8 @@ async def session_view(s: dict, rep: dict, cfg: dict) -> dict:
         },
         "subcategories": subs,
         # Every main question of this part, in asking order, worded as asked: the list beside the chat.
-        "questions": [{"id": q["question_id"], "text": fill(q["text"], category=title) if s["category_id"] else q["text"]}
+        "questions": [{"id": q["question_id"], "text": fill(q["text"], category=title) if s["category_id"] else q["text"],
+                       **({"attribute": q["attribute"]} if "attribute" in q else {})}
                       for q in await section_questions(s["section"], s["category_id"])],
         "parent": pretty(parent["name"]) if parent else None,  # the category a subcategory sits in
         "messages": await session_messages(s, cfg),
