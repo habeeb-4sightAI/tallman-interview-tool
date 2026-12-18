@@ -6,6 +6,8 @@ import {
   AudioLinesIcon,
   CheckIcon,
   ChevronLeftIcon,
+  ListChecksIcon,
+  MinusIcon,
   MicIcon,
   PlusIcon,
   SquareIcon,
@@ -39,6 +41,7 @@ import {
   InputGroupButton,
   InputGroupTextarea,
 } from "@/components/ui/input-group"
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Kbd } from "@/components/ui/kbd"
 import { Marker, MarkerContent } from "@/components/ui/marker"
 import MatrixOrb, { type MatrixOrbState } from "@/components/ui/matrix-orb"
@@ -50,6 +53,7 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  useMessageScroller,
 } from "@/components/ui/message-scroller"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
@@ -155,6 +159,8 @@ function Interview({ view }: { view: SessionView }) {
   const [voice, setVoice] = useState(false)
   /** Set while they add to their latest answer: the addition's id, kept across retries so it's saved once. */
   const [addId, setAddId] = useState<string | null>(null)
+  /** The question list, opened from the header on narrow screens. */
+  const [listOpen, setListOpen] = useState(false)
   const [adding, setAdding] = useState(false)
 
   /** Save the recording and turn it into text. Null when it couldn't be sent. */
@@ -203,6 +209,11 @@ function Interview({ view }: { view: SessionView }) {
   const kind = lastAssistant?.metadata?.kind
   const waiting = status === "submitted" || status === "streaming" || adding
   const finished = kind === "done" || confirmed
+  const steps = buildSteps(
+    view.questions ?? [],
+    messages,
+    kind === "question" && !waiting && !error
+  )
   // Finished here: the notes from before plus the one just saved. Reopened: the server's list has them all.
   const notes = [
     ...(lastAssistant?.metadata?.notes ?? []),
@@ -321,234 +332,554 @@ function Interview({ view }: { view: SessionView }) {
   }, [stopId])
 
   return (
-    <div className="flex h-page flex-col">
-      <header className="shrink-0">
-        <div className="mx-auto flex h-14 max-w-2xl items-center gap-2 px-2 sm:px-3">
-          <Button
-            nativeButton={false}
-            variant="ghost"
-            size="icon"
-            className="size-11 rounded-full"
-            render={<Link to="/home" />}
-            aria-label="Back to overview"
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <div className="min-w-0 flex-1 text-center">
-            <div className="truncate text-sm font-medium tracking-tight">
-              {prettyName(view.title)}
+    <MessageScrollerProvider autoScroll defaultScrollPosition="end">
+      <div className="flex h-page flex-col">
+        <header className="shrink-0">
+          <div className="mx-auto flex h-14 max-w-2xl items-center gap-2 px-2 sm:px-3">
+            <Button
+              nativeButton={false}
+              variant="ghost"
+              size="icon"
+              className="size-11 rounded-full"
+              render={<Link to="/home" />}
+              aria-label="Back to overview"
+            >
+              <ChevronLeftIcon />
+            </Button>
+            <div className="min-w-0 flex-1 text-center">
+              <div className="truncate text-sm font-medium tracking-tight">
+                {prettyName(view.title)}
+              </div>
+              {/* Which part of the catalog this is: one subcategory and the category it sits in, or all of a category. */}
+              {view.parent ? (
+                <div className="truncate text-xs text-muted-foreground">
+                  in <span className="text-foreground/80">{view.parent}</span>
+                </div>
+              ) : isCategory ? (
+                <div className="truncate text-xs text-muted-foreground">
+                  Whole category
+                  {view.subcategories.length > 0 &&
+                    ` · ${view.subcategories.length} subcategor${view.subcategories.length === 1 ? "y" : "ies"}`}
+                </div>
+              ) : (
+                <div className="font-mono text-[11px] text-faint">
+                  {view.label}
+                </div>
+              )}
             </div>
-            {/* Which part of the catalog this is: one subcategory and the category it sits in, or all of a category. */}
-            {view.parent ? (
-              <div className="truncate text-xs text-muted-foreground">
-                in <span className="text-foreground/80">{view.parent}</span>
-              </div>
-            ) : isCategory ? (
-              <div className="truncate text-xs text-muted-foreground">
-                Whole category
-                {view.subcategories.length > 0 &&
-                  ` · ${view.subcategories.length} subcategor${view.subcategories.length === 1 ? "y" : "ies"}`}
-              </div>
+            {steps.length > 0 && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-11 rounded-full text-muted-foreground lg:hidden"
+                onClick={() => setListOpen(true)}
+                aria-label="Questions in this part"
+              >
+                <ListChecksIcon />
+              </Button>
+            )}
+            {!finished ? (
+              <Button
+                variant="ghost"
+                className="h-11 rounded-full px-4 text-muted-foreground"
+                onClick={wrapUp}
+              >
+                Pause
+              </Button>
             ) : (
-              <div className="font-mono text-[11px] text-faint">
-                {view.label}
-              </div>
+              <span className="w-11" />
             )}
           </div>
-          {!finished ? (
-            <Button
-              variant="ghost"
-              className="h-11 rounded-full px-4 text-muted-foreground"
-              onClick={wrapUp}
-            >
-              Pause
-            </Button>
-          ) : (
-            <span className="w-11" />
-          )}
-        </div>
-        <Progress
-          value={pct}
-          aria-label="Section progress"
-          className="[&_[data-slot=progress-indicator]]:bg-brand [&_[data-slot=progress-indicator]]:duration-700 [&_[data-slot=progress-track]]:h-0.5 [&_[data-slot=progress-track]]:rounded-none"
-        />
-      </header>
+          <Progress
+            value={pct}
+            aria-label="Section progress"
+            className="[&_[data-slot=progress-indicator]]:bg-brand [&_[data-slot=progress-indicator]]:duration-700 [&_[data-slot=progress-track]]:h-0.5 [&_[data-slot=progress-track]]:rounded-none"
+          />
+        </header>
 
-      <MessageScrollerProvider autoScroll defaultScrollPosition="end">
-        <MessageScroller className="min-h-0 flex-1">
-          <MessageScrollerViewport>
-            <MessageScrollerContent className="mx-auto w-full max-w-2xl gap-8 px-5 pt-10 pb-10 sm:px-6">
-              {messages.map((m, i) => {
-                const k = m.metadata?.kind
-                if (
-                  m.role === "assistant" &&
-                  (k === "done" || (k === "readback" && confirmed))
-                )
-                  return null
-                const isNew = !initialIds.has(m.id)
-                const newSitting =
-                  manySittings &&
-                  !!sittings[i] &&
-                  sittings[i] !== sittings[i - 1]
-                return [
-                  newSitting && (
-                    <MessageScrollerItem
-                      key={`sitting-${sittings[i]}`}
-                      messageId={`sitting-${sittings[i]}`}
-                    >
-                      <SittingLine at={sittings[i]} />
+        <div className="flex min-h-0 flex-1">
+          {/* Where they are in this part: every question, its follow-ups, and what's done. */}
+          {steps.length > 0 && (
+            <aside className="hidden w-80 shrink-0 [scrollbar-width:thin] overflow-y-auto border-r border-border/60 px-4 pt-8 pb-10 lg:block">
+              <QuestionList steps={steps} />
+            </aside>
+          )}
+          <div className="flex min-w-0 flex-1 flex-col">
+            <MessageScroller className="min-h-0 flex-1">
+              <MessageScrollerViewport>
+                <MessageScrollerContent className="mx-auto w-full max-w-2xl gap-8 px-5 pt-10 pb-10 sm:px-6">
+                  {messages.map((m, i) => {
+                    const k = m.metadata?.kind
+                    if (
+                      m.role === "assistant" &&
+                      (k === "done" || (k === "readback" && confirmed))
+                    )
+                      return null
+                    const isNew = !initialIds.has(m.id)
+                    const newSitting =
+                      manySittings &&
+                      !!sittings[i] &&
+                      sittings[i] !== sittings[i - 1]
+                    return [
+                      newSitting && (
+                        <MessageScrollerItem
+                          key={`sitting-${sittings[i]}`}
+                          messageId={`sitting-${sittings[i]}`}
+                        >
+                          <SittingLine at={sittings[i]} />
+                        </MessageScrollerItem>
+                      ),
+                      <MessageScrollerItem
+                        key={m.id}
+                        messageId={m.id}
+                        // Only answers sent now: the scroller jumps back to the first anchor it hasn't handled, which
+                        // would be the oldest answer of a conversation reopened from earlier.
+                        scrollAnchor={m.role === "user" && isNew}
+                      >
+                        {m.role === "user" ? (
+                          <Answer
+                            m={m}
+                            animate={isNew}
+                            adding={m === lastAnswer && !!addId}
+                            onAdd={
+                              m === lastAnswer &&
+                              !m.metadata?.earlier &&
+                              kind === "question" &&
+                              !waiting &&
+                              !addId &&
+                              !error &&
+                              (m.metadata?.action ?? "answer") === "answer"
+                                ? () => setAddId(crypto.randomUUID())
+                                : undefined
+                            }
+                          />
+                        ) : k === "readback" ? (
+                          <Readback
+                            items={m.metadata?.readback ?? []}
+                            notes={m.metadata?.notes ?? []}
+                            onConfirm={async (edit) => {
+                              const r = await api<{ ok: boolean }>(
+                                `/sessions/${view.id}/confirm`,
+                                { json: { edit } }
+                              ).catch(() => ({ ok: false }))
+                              if (!r.ok)
+                                return void toast.error(
+                                  "Couldn’t save. Try again."
+                                )
+                              if (edit.trim())
+                                setSaved({
+                                  text: edit.trim(),
+                                  at: new Date().toISOString(),
+                                })
+                              setConfirmed(true)
+                            }}
+                          />
+                        ) : (
+                          <Question
+                            m={m}
+                            current={m === lastAssistant && !waiting}
+                            animate={isNew}
+                            orb={orbState}
+                            level={rec.level}
+                            greeting={m === firstAssistant ? greeting : null}
+                          />
+                        )}
+                      </MessageScrollerItem>,
+                    ]
+                  })}
+                  {waiting && (
+                    <MessageScrollerItem messageId="waiting">
+                      <div className="flex items-center gap-3">
+                        <MatrixOrb
+                          size={44}
+                          dots={7}
+                          state="thinking"
+                          color={brandHex()}
+                          labels={{ thinking: "" }}
+                        />
+                        <AiStatus state="thinking" timer={false} />
+                      </div>
                     </MessageScrollerItem>
-                  ),
-                  <MessageScrollerItem
-                    key={m.id}
-                    messageId={m.id}
-                    scrollAnchor={m.role === "user"}
+                  )}
+                  {finished && (
+                    <MessageScrollerItem messageId="done">
+                      <Done next={view.next} notes={notes} />
+                    </MessageScrollerItem>
+                  )}
+                  {error && (
+                    <MessageScrollerItem messageId="error">
+                      <Card
+                        size="sm"
+                        className="flex-row items-center justify-between gap-4 px-4"
+                      >
+                        <span className="text-sm text-muted-foreground">
+                          Couldn’t reach the server. Your answer is still here.
+                        </span>
+                        <Button
+                          className="h-10 rounded-full px-4"
+                          onClick={() => regenerate()}
+                        >
+                          Try again
+                        </Button>
+                      </Card>
+                    </MessageScrollerItem>
+                  )}
+                </MessageScrollerContent>
+              </MessageScrollerViewport>
+              <MessageScrollerButton className="rounded-full" />
+            </MessageScroller>
+
+            {kind === "question" && !error && (
+              <Composer
+                text={text}
+                setText={setText}
+                busy={waiting || transcribing || rec.recording}
+                waiting={waiting}
+                transcribing={transcribing}
+                optional={!!lastAssistant?.metadata?.optional}
+                closing={
+                  !!lastAssistant?.metadata?.closing &&
+                  lastAssistant.metadata.turn_type === "main"
+                }
+                rec={rec}
+                onSend={send}
+                onVoice={() => setVoice(true)}
+                adding={!!addId}
+                onCancelAdd={() => setAddId(null)}
+              />
+            )}
+          </div>
+        </div>
+        <Dialog open={listOpen} onOpenChange={setListOpen}>
+          <DialogContent
+            className="max-h-[80dvh] overflow-y-auto p-3 pt-4 sm:max-w-md"
+            // Focus (and so show) the question on screen now, not the first one.
+            initialFocus={() =>
+              document.querySelector<HTMLElement>(
+                '[role="dialog"] [aria-current="step"]'
+              )
+            }
+          >
+            <DialogTitle className="sr-only">
+              Questions in this part
+            </DialogTitle>
+            <QuestionList steps={steps} onPick={() => setListOpen(false)} />
+          </DialogContent>
+        </Dialog>
+        {voice && (
+          <Suspense
+            fallback={
+              <div className="fixed inset-x-0 top-0 bottom-(--footer-space) z-50 flex items-center justify-center bg-background">
+                <Spinner className="text-muted-foreground" />
+              </div>
+            }
+          >
+            <VoiceMode
+              sessionId={view.id}
+              title={view.title}
+              voice={view.voice}
+              question={
+                kind === "question" && !waiting && lastAssistant
+                  ? {
+                      id: lastAssistant.id,
+                      text: `${lastAssistant === firstAssistant && greeting ? `${greeting} ` : ""}${textOf(lastAssistant)}`,
+                    }
+                  : null
+              }
+              goodbye={
+                kind === "stop" && lastAssistant ? textOf(lastAssistant) : null
+              }
+              onStop={wrapUp}
+              ending={kind === "readback" || kind === "done"}
+              error={!!error}
+              onRetry={() => regenerate()}
+              upload={upload}
+              onAnswer={send}
+              onClose={() => setVoice(false)}
+            />
+          </Suspense>
+        )}
+      </div>
+    </MessageScrollerProvider>
+  )
+}
+
+type StepState = "done" | "skipped" | "dont_know" | "current" | "todo"
+type Step = {
+  id: string
+  /** What the list shows: the question, a key attribute's name, or "Anything else?". */
+  label: string
+  kind: "question" | "attribute" | "closing"
+  /** Its number in "Question n of N"; "anything else?" rounds have none. */
+  n?: number
+  state: StepState
+  /** Where it was asked in the chat, to scroll back to. */
+  at?: string
+  follow: { at: string; text: string; state: StepState }[]
+}
+
+/**
+ * The part's questions in asking order, each with its state and the follow-ups asked under it, read from the
+ * conversation (every sitting) so it changes with each answer. "Anything else?" rounds join at the end.
+ */
+function buildSteps(
+  questions: { id: string; text: string; attribute?: string }[],
+  messages: ChatMessage[],
+  live: boolean
+): Step[] {
+  const steps = new Map<string, Step>(
+    questions.map((q, i) => [
+      q.id,
+      {
+        id: q.id,
+        label: q.attribute ?? q.text,
+        kind: q.attribute ? "attribute" : "question",
+        n: i + 1,
+        state: "todo",
+        follow: [],
+      },
+    ])
+  )
+  messages.forEach((m, i) => {
+    const md = m.metadata
+    if (m.role !== "assistant" || md?.kind !== "question" || !md.question_id)
+      return
+    const reply = messages[i + 1]?.role === "user" ? messages[i + 1] : null
+    const action = reply?.metadata?.action ?? "answer"
+    // A side remark ("what do you mean?") leaves the question open: it is asked again.
+    if (reply && action === "aside") return
+    const state: StepState | null = reply
+      ? action === "skip"
+        ? "skipped"
+        : action === "dont_know"
+          ? "dont_know"
+          : "done"
+      : live && i === messages.length - 1
+        ? "current"
+        : null
+    if (!state) return
+    const text = md.question ?? textOf(m)
+    let step = steps.get(md.question_id)
+    if (!step) {
+      // An "anything else?" round, or a question no longer in the list.
+      step = {
+        id: md.question_id,
+        label: md.closing ? "Anything else?" : text,
+        kind: md.closing ? "closing" : "question",
+        state: "todo",
+        follow: [],
+      }
+      steps.set(md.question_id, step)
+    }
+    if (md.turn_type === "follow_up" || md.turn_type === "more_detail")
+      step.follow.push({ at: m.id, text, state })
+    else {
+      step.state = state
+      step.at ??= m.id
+    }
+  })
+  return [...steps.values()]
+}
+
+const GROUPS: { kind: Step["kind"]; title?: string }[] = [
+  { kind: "question" },
+  { kind: "attribute", title: "Key attributes" },
+  { kind: "closing", title: "Before we finish" },
+]
+
+/** Where they are in this part: one timeline of its questions, the one on screen lifted out, follow-ups under each. */
+function QuestionList({
+  steps,
+  onPick,
+}: {
+  steps: Step[]
+  /** Set in the phone pop-up: picking a question closes it. */
+  onPick?: () => void
+}) {
+  const { scrollToMessage } = useMessageScroller()
+  // Keep the question on screen now in view as the list grows.
+  const hereRef = useRef<HTMLLIElement>(null)
+  const isHere = (s: Step) =>
+    s.state === "current" || s.follow.some((f) => f.state === "current")
+  const hereKey = steps.find(isHere)?.id
+  useEffect(() => {
+    // A frame later: the phone pop-up is still being laid out when the list mounts.
+    const id = requestAnimationFrame(() =>
+      hereRef.current?.scrollIntoView({ block: "nearest" })
+    )
+    return () => cancelAnimationFrame(id)
+  }, [hereKey])
+  const numbered = steps.filter((s) => s.n)
+  const done = numbered.filter(
+    (s) => s.state !== "todo" && s.state !== "current"
+  ).length
+  const go = (at?: string) => {
+    if (!at) return
+    const jump = () =>
+      scrollToMessage(at, { behavior: "smooth", align: "start" })
+    if (!onPick) return void jump()
+    onPick() // the pop-up closes first: scrolling during its close animation lands short
+    setTimeout(jump, 200)
+  }
+
+  return (
+    // min-w-0: inside the pop-up's grid the list would otherwise grow to its longest line instead of wrapping.
+    <nav aria-label="Questions in this part" className="min-w-0">
+      {/* In the phone pop-up, the count stays clear of the close button. */}
+      <div
+        className={cn(
+          "flex items-baseline justify-between gap-3 px-3 pb-3",
+          onPick && "pr-10"
+        )}
+      >
+        <h2 className="font-heading text-xl tracking-[-0.01em]">Questions</h2>
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {done} of {numbered.length} done
+        </span>
+      </div>
+      {GROUPS.map(({ kind, title }) => {
+        const group = steps.filter((s) => s.kind === kind)
+        if (!group.length) return null
+        return (
+          <div key={kind}>
+            {title && (
+              <h3 className="px-3 pt-5 pb-1.5 text-xs font-medium text-muted-foreground">
+                {title}
+              </h3>
+            )}
+            <ol className="flex flex-col gap-0.5">
+              {group.map((s, i) => {
+                const here = isHere(s)
+                const finished = s.state !== "todo" && s.state !== "current"
+                return (
+                  <li
+                    key={s.id}
+                    ref={here ? hereRef : undefined}
+                    className={cn(
+                      "relative rounded-2xl transition-[background-color,box-shadow] duration-200",
+                      here && (onPick ? "bg-muted/70" : "bg-card shadow-card")
+                    )}
                   >
-                    {m.role === "user" ? (
-                      <Answer
-                        m={m}
-                        animate={isNew}
-                        adding={m === lastAnswer && !!addId}
-                        onAdd={
-                          m === lastAnswer &&
-                          !m.metadata?.earlier &&
-                          kind === "question" &&
-                          !waiting &&
-                          !addId &&
-                          !error &&
-                          (m.metadata?.action ?? "answer") === "answer"
-                            ? () => setAddId(crypto.randomUUID())
-                            : undefined
-                        }
-                      />
-                    ) : k === "readback" ? (
-                      <Readback
-                        items={m.metadata?.readback ?? []}
-                        notes={m.metadata?.notes ?? []}
-                        onConfirm={async (edit) => {
-                          const r = await api<{ ok: boolean }>(
-                            `/sessions/${view.id}/confirm`,
-                            { json: { edit } }
-                          ).catch(() => ({ ok: false }))
-                          if (!r.ok)
-                            return void toast.error("Couldn’t save. Try again.")
-                          if (edit.trim())
-                            setSaved({
-                              text: edit.trim(),
-                              at: new Date().toISOString(),
-                            })
-                          setConfirmed(true)
-                        }}
-                      />
-                    ) : (
-                      <Question
-                        m={m}
-                        current={m === lastAssistant && !waiting}
-                        animate={isNew}
-                        orb={orbState}
-                        level={rec.level}
-                        greeting={m === firstAssistant ? greeting : null}
+                    {/* The line to the next question: green once this one is behind them. */}
+                    {i < group.length - 1 && (
+                      <span
+                        aria-hidden
+                        className={cn(
+                          "absolute top-9 -bottom-3 left-[23.5px] w-px",
+                          finished ? "bg-ok/40" : "bg-border"
+                        )}
                       />
                     )}
-                  </MessageScrollerItem>,
-                ]
-              })}
-              {waiting && (
-                <MessageScrollerItem messageId="waiting">
-                  <div className="flex items-center gap-3">
-                    <MatrixOrb
-                      size={44}
-                      dots={7}
-                      state="thinking"
-                      color={brandHex()}
-                      labels={{ thinking: "" }}
-                    />
-                    <AiStatus state="thinking" timer={false} />
-                  </div>
-                </MessageScrollerItem>
-              )}
-              {finished && (
-                <MessageScrollerItem messageId="done">
-                  <Done next={view.next} notes={notes} />
-                </MessageScrollerItem>
-              )}
-              {error && (
-                <MessageScrollerItem messageId="error">
-                  <Card
-                    size="sm"
-                    className="flex-row items-center justify-between gap-4 px-4"
-                  >
-                    <span className="text-sm text-muted-foreground">
-                      Couldn’t reach the server. Your answer is still here.
-                    </span>
-                    <Button
-                      className="h-10 rounded-full px-4"
-                      onClick={() => regenerate()}
+                    <button
+                      type="button"
+                      onClick={() => go(s.at)}
+                      disabled={!s.at}
+                      aria-current={here ? "step" : undefined}
+                      className={cn(
+                        "flex min-h-11 w-full items-start gap-3 rounded-2xl px-3 py-2 text-left transition-[background-color] duration-150 disabled:cursor-default",
+                        !here && "enabled:hover:bg-muted/60"
+                      )}
                     >
-                      Try again
-                    </Button>
-                  </Card>
-                </MessageScrollerItem>
-              )}
-            </MessageScrollerContent>
-          </MessageScrollerViewport>
-          <MessageScrollerButton className="rounded-full" />
-        </MessageScroller>
-      </MessageScrollerProvider>
+                      <StepNode step={s} />
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 pt-0.5 text-[13.5px] leading-snug text-pretty",
+                          s.kind === "question" ? "line-clamp-2" : "truncate",
+                          here
+                            ? "font-medium text-foreground"
+                            : s.state === "done"
+                              ? "text-foreground/80"
+                              : "text-muted-foreground"
+                        )}
+                        title={s.label}
+                      >
+                        {s.label}
+                      </span>
+                    </button>
+                    {s.follow.length > 0 && (
+                      <ul className="flex flex-col gap-1 pr-3 pb-2.5 pl-[3.25rem]">
+                        {s.follow.map((f) => (
+                          <li
+                            key={f.at}
+                            title={f.text}
+                            className={cn(
+                              "flex items-center gap-2 text-xs",
+                              f.state === "current"
+                                ? "font-medium text-foreground"
+                                : "text-muted-foreground"
+                            )}
+                          >
+                            <span
+                              aria-hidden
+                              className={cn(
+                                "size-1.5 shrink-0 rounded-full",
+                                f.state === "current"
+                                  ? "bg-brand"
+                                  : f.state === "done"
+                                    ? "bg-ok/60"
+                                    : "bg-border"
+                              )}
+                            />
+                            <span className="truncate">{f.text}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                )
+              })}
+            </ol>
+          </div>
+        )
+      })}
+    </nav>
+  )
+}
 
-      {kind === "question" && !error && (
-        <Composer
-          text={text}
-          setText={setText}
-          busy={waiting || transcribing || rec.recording}
-          waiting={waiting}
-          transcribing={transcribing}
-          optional={!!lastAssistant?.metadata?.optional}
-          closing={
-            !!lastAssistant?.metadata?.closing &&
-            lastAssistant.metadata.turn_type === "main"
-          }
-          rec={rec}
-          onSend={send}
-          onVoice={() => setVoice(true)}
-          adding={!!addId}
-          onCancelAdd={() => setAddId(null)}
-        />
+/** Done (tick), on screen now (red, with its number), skipped (dash), didn't know (?), or still to come (numbered ring). */
+function StepNode({ step }: { step: Step }) {
+  const label = {
+    done: "Answered",
+    current: "On screen now",
+    skipped: "Skipped",
+    dont_know: "Didn’t know",
+    todo: "Not asked yet",
+  }[step.state]
+  // A question without a number ("anything else?") gets a dot instead.
+  const mark = step.n ?? (
+    <span
+      className={cn(
+        "size-1.5 rounded-full",
+        step.state === "current" ? "bg-white" : "bg-border"
       )}
-      {voice && (
-        <Suspense
-          fallback={
-            <div className="fixed inset-x-0 top-0 bottom-(--footer-space) z-50 flex items-center justify-center bg-background">
-              <Spinner className="text-muted-foreground" />
-            </div>
-          }
-        >
-          <VoiceMode
-            sessionId={view.id}
-            title={view.title}
-            voice={view.voice}
-            question={
-              kind === "question" && !waiting && lastAssistant
-                ? {
-                    id: lastAssistant.id,
-                    text: `${lastAssistant === firstAssistant && greeting ? `${greeting} ` : ""}${textOf(lastAssistant)}`,
-                  }
-                : null
-            }
-            goodbye={
-              kind === "stop" && lastAssistant ? textOf(lastAssistant) : null
-            }
-            onStop={wrapUp}
-            ending={kind === "readback" || kind === "done"}
-            error={!!error}
-            onRetry={() => regenerate()}
-            upload={upload}
-            onAnswer={send}
-            onClose={() => setVoice(false)}
-          />
-        </Suspense>
+    />
+  )
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      className={cn(
+        "relative z-[1] grid size-6 shrink-0 place-items-center rounded-full text-[11px] font-medium tabular-nums",
+        {
+          done: "bg-ok-soft text-ok",
+          current:
+            "bg-brand text-white shadow-[0_0_0_4px_color-mix(in_oklch,var(--brand)_14%,transparent)]",
+          skipped: "bg-muted text-muted-foreground",
+          dont_know: "bg-muted text-muted-foreground",
+          todo: "bg-background text-muted-foreground ring-1 ring-border ring-inset",
+        }[step.state]
       )}
-    </div>
+    >
+      {step.state === "done" ? (
+        <CheckIcon className="size-3.5" strokeWidth={2.75} />
+      ) : step.state === "skipped" ? (
+        <MinusIcon className="size-3.5" strokeWidth={2.75} />
+      ) : step.state === "dont_know" ? (
+        "?"
+      ) : (
+        mark
+      )}
+    </span>
   )
 }
 

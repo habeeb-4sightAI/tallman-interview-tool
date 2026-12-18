@@ -1228,6 +1228,11 @@ with TestClient(app) as c:
     v = other.get(f"/api/sessions/{sub_sid}").json()
     assert (v["title"], v["parent"], v["subcategories"]) == ("Rubber Line Hose", "Cover Up", []), v
     assert v["greeting"].endswith("Let’s talk about Rubber Line Hose in Cover Up."), "named with the category it sits in"
+    # The list beside the chat: every main question of the part, worded as asked, key attributes included.
+    assert [q["id"] for q in v["questions"]][-2:] == [interview.attribute_id("class"), interview.attribute_id("length")]
+    assert all("{category}" not in q["text"] for q in v["questions"]) and "Rubber Line Hose" in v["questions"][-1]["text"]
+    assert [q.get("attribute") for q in v["questions"]][-3:] == [None, "class", "length"], "key attributes are named"
+    assert v["messages"][-1]["metadata"]["question"] == v["questions"][0]["text"], "the question alone, without any reflection"
     # Catalog capitals are read as names, here and in the interviewer's questions.
     for raw, shown in [("FULL BODY HARNESS", "Full Body Harness"), ("BUCKET ESCAPE & RESCUE", "Bucket Escape & Rescue"),
                        ("CU/AL CONNECTORS", "CU/AL Connectors"), ("HOT-LINE CLAMPS AND TAPS", "Hot-Line Clamps and Taps"),
