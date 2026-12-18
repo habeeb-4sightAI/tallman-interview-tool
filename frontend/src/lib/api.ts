@@ -75,6 +75,8 @@ export type Meta = {
   input_mode?: "typed" | "voice" | "mixed" | null
   audio_ids?: string[]
   stt_text?: string | null
+  /** On a question: the question alone, without the interviewer's lead-in. Missing from older servers. */
+  question?: string
   /** When the sitting this message belongs to started; `earlier` when that is not the sitting open now. */
   sitting?: string
   earlier?: boolean
@@ -90,6 +92,8 @@ export type SessionView = {
   next: { section: string; title: string } | null
   first_name: string
   subcategories: string[]
+  /** Every main question of this part, in asking order, worded as asked. Missing from older servers. */
+  questions?: { id: string; text: string }[]
   /** The category a subcategory sits in; null otherwise. Missing from older servers. */
   parent?: string | null
   messages: ChatMessage[]

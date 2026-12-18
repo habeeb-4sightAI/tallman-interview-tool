@@ -71,7 +71,9 @@ function MessageScrollerItem({
       data-slot="message-scroller-item"
       scrollAnchor={scrollAnchor}
       className={cn(
-        "min-w-0 shrink-0 [contain-intrinsic-size:auto_10rem] [content-visibility:auto]",
+        // No content-visibility:auto: messages never drawn get a guessed height, and the scroller's jumps
+        // (to a sent answer, to a question picked in the list) then land on the wrong message. Chats are short.
+        "min-w-0 shrink-0",
         className
       )}
       {...props}

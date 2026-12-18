@@ -612,6 +612,7 @@ async def question_message(s: dict, cfg: dict) -> dict:
         "kind": "question",
         "turn_type": p["turn_type"],
         "closing": closing(p["question_id"]),
+        "question": p["text"],
         "question_id": p["question_id"],
         "optional": p.get("optional", False),
         "progress": await progress(s),
@@ -635,7 +636,7 @@ async def session_messages(s: dict, cfg: dict) -> list[dict]:
         shown_type = t["turn_type"] if t["turn_type"] != "aside" else "follow_up" if t["parent_turn_id"] else "main"
         msgs.append(_msg("assistant", t.get("shown_text") or t["question_text"],
                          {"kind": "question", "turn_type": shown_type, "question_id": t["question_id"],
-                          "closing": closing(t["question_id"]), **when}))
+                          "closing": closing(t["question_id"]), "question": t["question_text"], **when}))
         action = {"answered": "answer", "skipped": "skip", "aside": "aside"}.get(t["answer_status"], "dont_know")
         label = t["answer_text"] or {"skip": "Skipped", "dont_know": "I don’t know"}.get(action, "")
         msgs.append(_msg("user", label, {"kind": "answer", "action": action, "input_mode": t.get("input_mode"), **when}))
@@ -683,6 +684,9 @@ async def session_view(s: dict, rep: dict, cfg: dict) -> dict:
                                               "nudge_seconds", "end_of_part")},
         },
         "subcategories": subs,
+        # Every main question of this part, in asking order, worded as asked: the list beside the chat.
+        "questions": [{"id": q["question_id"], "text": fill(q["text"], category=title) if s["category_id"] else q["text"]}
+                      for q in await section_questions(s["section"], s["category_id"])],
         "parent": pretty(parent["name"]) if parent else None,  # the category a subcategory sits in
         "messages": await session_messages(s, cfg),
     }
