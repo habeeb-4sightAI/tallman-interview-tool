@@ -49,6 +49,7 @@ import {
   ApiError,
   fmtDate,
   prettyName,
+  prettyPath,
   type Home,
   type Status,
 } from "@/lib/api"
@@ -242,7 +243,7 @@ function NextUp(p: {
     eyebrow = r.revisit
       ? "Pick up where you left off · skipped questions"
       : "Pick up where you left off"
-    title = r.title
+    title = prettyPath(r.title)
     label = r.label
     status = r.status
     preview = r.next_question
@@ -578,6 +579,16 @@ function Node({ s }: { s: Status }) {
 
 type Filter = "all" | "started" | "done"
 
+const dot = (state: Status["state"]) =>
+  cn(
+    "size-2 shrink-0 rounded-full",
+    state === "done"
+      ? "bg-ok"
+      : state === "in_progress"
+        ? "bg-brand"
+        : "bg-border"
+  )
+
 function Categories(p: {
   home: Home
   start: Start
@@ -585,29 +596,73 @@ function Categories(p: {
 }) {
   const [q, setQ] = useState("")
   const [filter, setFilter] = useState<Filter>("all")
+  const [open, setOpen] = useState<string | null>(null)
   const cats = p.home.categories
   const needle = q.trim().toLowerCase()
   const counts = {
     all: cats.length,
-    started: cats.filter((c) => c.status.state === "in_progress").length,
-    done: cats.filter((c) => c.status.state === "done").length,
+    started: cats.filter((c) => c.state === "in_progress").length,
+    done: cats.filter((c) => c.state === "done").length,
   }
-  // Search the category names and the product types inside them, so "carabiner" finds Fall Protection.
+  // Search the category names and the subcategories inside them, so "carabiner" opens Fall Protection at Carabiners.
   const shown = cats
     .filter(
       (c) =>
         filter === "all" ||
-        (filter === "started"
-          ? c.status.state === "in_progress"
-          : c.status.state === "done")
+        (filter === "started" ? c.state === "in_progress" : c.state === "done")
     )
     .map((c) => ({
       ...c,
-      hit: needle
-        ? c.subcategories.find((s) => s.toLowerCase().includes(needle))
-        : undefined,
+      hits:
+        needle && !c.name.toLowerCase().includes(needle)
+          ? c.subcategories.filter((s) => s.name.toLowerCase().includes(needle))
+          : null,
     }))
-    .filter((c) => !needle || c.name.toLowerCase().includes(needle) || c.hit)
+    .filter((c) => !c.hits || c.hits.length > 0)
+
+  /** One interview to start: a whole category (with a line under it), or one subcategory. */
+  const part = (
+    id: string,
+    label: string,
+    status: Status,
+    line?: { text: string; hit: boolean }
+  ) => (
+    <button
+      type="button"
+      onClick={() => p.start("C", id)}
+      disabled={p.isBusy("C", id)}
+      className={cn(
+        "group flex w-full items-center gap-3 rounded-xl px-2 text-left transition-colors hover:bg-muted/70",
+        line ? "min-h-12 py-2" : "min-h-11 py-1.5"
+      )}
+    >
+      <span className={dot(status.state)} />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[15px]">{label}</span>
+        {line && (
+          <span
+            className={cn(
+              "block truncate text-xs",
+              line.hit ? "text-brand" : "text-muted-foreground"
+            )}
+          >
+            {line.text}
+          </span>
+        )}
+      </span>
+      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+        {p.isBusy("C", id) ? (
+          <Spinner />
+        ) : status.state === "done" ? (
+          "Done"
+        ) : status.state === "in_progress" ? (
+          `${status.done}/${status.total}`
+        ) : (
+          <ArrowRightIcon className="size-3.5 text-faint transition-[translate,color] group-hover:translate-x-0.5 group-hover:text-foreground" />
+        )}
+      </span>
+    </button>
+  )
 
   return (
     <Card
@@ -619,8 +674,8 @@ function Categories(p: {
           Product categories
         </CardTitle>
         <CardDescription>
-          Do any you know well, whenever you have time. About ten questions
-          each.
+          Pick a category you know well to talk about all of it, or open its
+          list to pick just one subcategory. About ten questions each.
         </CardDescription>
       </CardHeader>
       {cats.length === 0 ? (
@@ -672,54 +727,65 @@ function Categories(p: {
                 Nothing here.
               </li>
             )}
-            {shown.map((c) => (
-              <li key={c.id}>
-                <button
-                  type="button"
-                  onClick={() => p.start("C", c.id)}
-                  disabled={p.isBusy("C", c.id)}
-                  className="group flex min-h-12 w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-muted/70"
-                >
-                  <span
-                    className={cn(
-                      "size-2 shrink-0 rounded-full",
-                      c.status.state === "done"
-                        ? "bg-ok"
-                        : c.status.state === "in_progress"
-                          ? "bg-brand"
-                          : "bg-border"
-                    )}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[15px]">{c.name}</span>
-                    {/* What's in it, so they recognise the category; the matched product type when searching. */}
-                    {c.subcategories.length > 0 && (
-                      <span
+            {shown.map((c) => {
+              const n = c.subcategories.length
+              // What's in it, so they recognise the category; the matched subcategories when searching.
+              const line =
+                n === 0
+                  ? undefined
+                  : {
+                      text: c.hits
+                        ? c.hits.map((s) => prettyName(s.name)).join(", ")
+                        : `${c.subcategories
+                            .slice(0, 2)
+                            .map((s) => prettyName(s.name))
+                            .join(", ")}${n > 2 ? ` +${n - 2}` : ""}`,
+                      hit: !!c.hits,
+                    }
+              const expanded = n > 0 && (open === c.id || c.hits !== null)
+              const subsStarted = c.subcategories.some(
+                (s) => s.status.state !== "not_started"
+              )
+              // The row starts the whole category; the count beside it opens the subcategories to pick one instead.
+              return (
+                <li key={c.id}>
+                  <div className="flex items-center gap-1">
+                    <div className="min-w-0 flex-1">
+                      {part(c.id, c.name, c.status, line)}
+                    </div>
+                    {n > 0 && (
+                      <button
+                        type="button"
+                        aria-expanded={expanded}
+                        aria-label={`${expanded ? "Hide" : "Show"} the ${n} subcategories of ${c.name}`}
+                        onClick={() => setOpen(open === c.id ? null : c.id)}
                         className={cn(
-                          "block truncate text-xs",
-                          c.hit ? "text-brand" : "text-muted-foreground"
+                          "flex h-10 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs tabular-nums transition-colors hover:bg-muted/70 hover:text-foreground",
+                          subsStarted ? "text-brand" : "text-muted-foreground"
                         )}
                       >
-                        {c.hit
-                          ? prettyName(c.hit)
-                          : `${c.subcategories.slice(0, 2).map(prettyName).join(", ")}${c.subcategories.length > 2 ? ` +${c.subcategories.length - 2}` : ""}`}
-                      </span>
+                        {n}
+                        <ChevronDownIcon
+                          className={cn(
+                            "size-4 transition-transform duration-200",
+                            expanded && "rotate-180"
+                          )}
+                        />
+                      </button>
                     )}
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                    {p.isBusy("C", c.id) ? (
-                      <Spinner />
-                    ) : c.status.state === "done" ? (
-                      "Done"
-                    ) : c.status.state === "in_progress" ? (
-                      `${c.status.done}/${c.status.total}`
-                    ) : (
-                      <ArrowRightIcon className="size-3.5 text-faint transition-[translate,color] group-hover:translate-x-0.5 group-hover:text-foreground" />
-                    )}
-                  </span>
-                </button>
-              </li>
-            ))}
+                  </div>
+                  {expanded && (
+                    <ul className="mb-2 ml-[0.8125rem] border-l border-border/70 pl-2">
+                      {(c.hits ?? c.subcategories).map((s) => (
+                        <li key={s.id}>
+                          {part(s.id, prettyName(s.name), s.status)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              )
+            })}
           </ul>
         </CardContent>
       )}

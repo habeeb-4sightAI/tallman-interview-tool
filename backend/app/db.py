@@ -53,6 +53,9 @@ async def _setup() -> None:
     await db.auth_sessions.create_index("rep_id")
     await db.confirmations.create_index([("rep_id", 1), ("section", 1), ("category_id", 1)])
     await db.summaries.create_index("category_id")
+    # ponytail: kept forever; add a TTL index on "at" if the shared cluster runs short of space.
+    await db.audit.create_index([("at", -1)])
+    await db.usage.create_index([("at", -1)])
 
     # The database is the master: the starting sets go in once, then the admin Questions and Prompt screens manage them.
     for name, text in PROMPTS.items():

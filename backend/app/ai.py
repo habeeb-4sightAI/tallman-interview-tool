@@ -1,16 +1,49 @@
 """OpenRouter calls: the interviewer's turn (converse), speech-to-text, and text-to-speech for voice mode.
 
 No database access here: model ids, the voice and the never-say words come in as arguments (from settings).
+Every call is metered: `on_usage`, when the app sets it, gets one record per call (see logbook.usage).
 """
 
 import base64
 import json
 import os
 import re
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import httpx
 
 OPENROUTER = "https://openrouter.ai/api/v1"
+
+on_usage: Callable[[dict], Awaitable[None]] | None = None  # set by the app; scripts and tests leave it unset
+
+
+@asynccontextmanager
+async def _metered(purpose: str, model: str, **extra):
+    """One usage record per call, failed ones too. The caller passes the response to `rec["read"]`."""
+    rec: dict = {"purpose": purpose, "model": model, **extra}
+    t0 = time.monotonic()
+
+    def read(r: httpx.Response) -> None:
+        rec["status"] = r.status_code
+        try:
+            j = r.json() if "json" in r.headers.get("content-type", "") else {}
+        except ValueError:
+            j = {}
+        u = j.get("usage") or {}
+        rec.update(generation_id=j.get("id"), tokens_in=u.get("prompt_tokens") or u.get("input_tokens"),
+                   tokens_out=u.get("completion_tokens") or u.get("output_tokens"), cost=u.get("cost"))
+
+    try:
+        yield read
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"[:500]
+        raise
+    finally:
+        rec["ms"] = round((time.monotonic() - t0) * 1000)
+        if on_usage:
+            await on_usage(rec)
 
 
 def _headers() -> dict[str, str]:
@@ -27,7 +60,7 @@ Remember the earlier conversation the way a person listening would: know what th
 
 kind: what their latest words are.
 - "answer": they answered the question on the table, even briefly or partly. If they answer and also say something else, it is still "answer".
-- "already_answered": they say they already told you this, on this question or earlier, or that they have nothing more to add ("that's all", "nothing else", "that's it"), without saying anything new. If their words carry an answer, even one they gave before, it is "answer".
+- "already_answered": they say they already told you this, on this question or earlier, or that they have nothing more to add ("that's all", "nothing else", "that's it"), without saying anything new. If their words carry an answer, even one they gave before, it is "answer": "Like I said, ..." or "As I said, ..." followed by an answer is "answer".
 - "decline": they don't want to answer this one ("I'd rather not", "skip that", "pass", "next one").
 - "dont_know": they don't know or can't remember.
 - "clarify": they don't understand the question, ask what you mean, or ask you to remind them what they said earlier.
@@ -37,7 +70,7 @@ kind: what their latest words are.
 - "stop": they want to stop or pause the interview now.
 
 say: one short spoken line that comes before the next question. At most about 25 words. Never put a question in it.
-- answer: reflect back the heart of what they said, in their own words ("So size first, then where it's used."). Leave it empty when there is nothing worth reflecting. Do not open every line the same way.
+- answer: reflect back the heart of what they said, in their own words ("So size first, then where it's used."). When they covered several points, name them together briefly instead of picking one, still without names or prices. Leave it empty when there is nothing worth reflecting. Do not open every line the same way.
 - already_answered: a few words and nothing more ("Okay." or "Right, you covered that."). Never say how well they covered it.
 - decline: let it go kindly ("No problem, we'll skip that one.").
 - dont_know: accept it ("That's fine.").
@@ -47,15 +80,20 @@ say: one short spoken line that comes before the next question. At most about 25
 - off_topic: one friendly short line.
 - stop: a short goodbye that says everything is saved and they can come back any time.
 
-follow_up: only when kind is "answer". ONE short neutral question about what they just said, or empty to move on.
-- Ask one when the answer is vague or general, or when they mention a step, rule or habit without saying how or why.
+follow_up: only when kind is "answer". ONE short neutral question, or empty to move on.
+- Go wide before deep: help them cover everything the main question asks before going deep on one part of it.
+- When they name several kinds, types or cases, ask how they tell them apart or how they decide which one a customer needs. Never ask them to pick one of them to talk about.
+- When their answer is specific and says why, do not dig further into that same point. Ask what else matters for the question on the table besides it, or leave it empty.
+- Never ask two follow-ups in a row about the same detail, measurement, part or document. When the question on the table is already a follow-up (it differs from the main question), do not go further into its point: ask what else matters for the main question besides it, or leave it empty.
+- Ask for more depth only when the answer is vague or general, or when they mention a step, rule or habit without saying how or why.
+- Favour how they decide, what they ask the customer and what goes wrong over specs: sizes, ratings, measurements, standards and who writes the job specs are in the catalogs and job papers.
 - Leave it empty when the answer, or what they said earlier, already covers the question, or when follow_ups_left is 0.
 - Never ask again what was already asked about this question, even in other words.
 - No examples in it: no "like ..." or "such as ..." after the question.
 - Stay on what the question on the table is after. When it asks what people call something or which words they use, ask about other names or words, who uses them, or what one of their words means. When it asks how they work, ask how, why, what happens next, or for the last real time.
 - It may build on something they said earlier, in their own words ("You mentioned storm work. ...").
 - When thin is true you must ask one that invites more detail about their own words.
-- Neutral probes only, like: "Can you take me through the last real time this happened?", "Why is that the first thing you ask?", "What happens next?", "What do you mean by [their own word]?", "Do you hear any other names for it?"
+- Neutral probes only, like: "Besides that, what else matters when choosing?", "How do you tell those apart?", "How do you decide which one they need?", "Can you take me through the last real time this happened?", "Why is that the first thing you ask?", "What happens next?", "What do you mean by [their own word]?", "Do you hear any other names for it?"
 - Never name a product type, size, rating or measurement the person hasn't said themselves (such as a tonnage, a class or a length). Ask about it in their own words instead.
 
 fact: only when kind is "ask_us", the one fact they are asking for: how_long, who_reads, is_saved, can_stop, can_skip, why, names_prices, fix_later (they want to change or add to an earlier answer). Use unknown if none fits. For every other kind use none.
@@ -123,7 +161,7 @@ async def converse(question: str, main_question: str, thread: list[tuple[str, st
                    system: str | None = None, earlier: list[tuple[str, str]] = (), left_out: bool = False) -> dict:
     """What the person meant and what to say back: {"kind", "say", "follow_up", "fact"}, checked in code."""
     user = turn_message(question, main_question, thread, latest, category, thin, follow_ups_left, earlier, left_out)
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with _metered("interviewer", model) as read, httpx.AsyncClient(timeout=10) as client:
         r = await client.post(
             f"{OPENROUTER}/chat/completions",
             headers=_headers(),
@@ -138,8 +176,10 @@ async def converse(question: str, main_question: str, thread: list[tuple[str, st
                     "type": "json_schema",
                     "json_schema": {"name": "turn", "strict": True, "schema": CONVERSE_SCHEMA},
                 },
+                "usage": {"include": True},
             },
         )
+        read(r)
         r.raise_for_status()
     return _checked(json.loads(r.json()["choices"][0]["message"]["content"]), never_say)
 
@@ -158,22 +198,40 @@ def _checked(out: dict, never_say: list[str]) -> dict:
 
 
 # One summary per person per category, for an assistant to answer from later.
-SUMMARY = """You write the summary of one Tallman team member's interview about one product category. Tallman distributes utility line tools and equipment. An AI assistant will later read many of these summaries to answer questions about the category and to work out which category a customer means, so the summary must stand on its own.
+SUMMARY = """You write the summary of one Tallman team member's interview about one product category or subcategory. Tallman distributes utility line tools and equipment. An AI assistant will later read many of these summaries, without the interview, to answer questions about the category, to work out which category a customer means, and to learn how Tallman's people decide what a customer needs. So the summary must stand on its own and lose nothing the team member said.
 
-Plain text, no markdown. Follow the questions that were asked, in order, each as a short label ending in a colon followed by what they said. Leave out every question they skipped, didn't know or had nothing to add to, without mentioning it. Finish with one line "Keywords:" listing every name, term and keyword a customer might use for this category, separated by commas.
+Format: plain text. No markdown: no #, no **, no tables; lines starting with "- " are fine. Go through the interview in order. For each question they answered, write a short label for what it covered, a colon, then what they said; their follow-up answers go under the same label. When an answer is really about something other than the question, label it by what it is about. Labels name the topic only. The summary is about the products and the work, never about the interview: no notes on how an answer was given (cut off, in pieces, to which question) or on what was left unsaid. What they added when their answers were read back goes last, under "Added at the end:". Leave out every question they skipped, didn't know or had nothing to add to, without mentioning it. A question asking for keywords gets no label either: its answer goes into the Keywords line. Finish with exactly one "Keywords:" line.
 
-Rules:
-- Use only what the team member said. Never add facts, products, names or examples of your own.
-- Keep their own words, and quote customer wording exactly when they gave it.
-- Keep every distinct name, term, user type and use case they mentioned, even ones said only once.
-- Leave out filler and repeats, the way people talk when they speak ("someone's going to be using", "you know", "kind of", the same point said twice). Never drop a technical word, number, size, name or anything that changes what they meant.
-- Leave out the names of customers and people, and prices. Keep brand and product names: customers often use a brand as the word for the product.
-- Short: a line or a few short sentences per question."""
+Keep everything they said:
+- Every fact, product name, term, product type, user type, use case, step, size, number with its unit, rating, standard and brand, even ones said only once or in passing.
+- Every rule, condition and decision exactly as they put it: what decides which product, what they ask the customer and in what order, when something is or isn't needed, limits ("never smaller than", "only when"), exceptions and warnings. These matter most.
+- What goes wrong, what gets mixed up, and how they catch it.
+- What customers say: quote their words exactly, in quotation marks.
+- That the category is wrong, too broad or belongs elsewhere, when they say so.
+- Uncertainty they express ("maybe", "I think", "not always"). When they correct themselves ("750, no sorry, 1000"), keep only the corrected version and leave the wrong one out everywhere, the Keywords line included.
+
+Stay faithful:
+- Use only what they said. Never add facts, products, names, examples, explanations or conclusions of your own.
+- Never join two things they said into a claim they didn't make, and never fill in words they left out.
+- Spoken answers sometimes arrive cut into pieces, one starting mid-sentence where the last one stopped. Put pieces of the same sentence back together in their words, without adding any word that adds a fact. A piece that still makes no sense on its own is kept as they said it.
+- Keep their own words for technical terms and products; don't swap in synonyms or correct their spelling of a term.
+
+Leave out:
+- Filler and repeats from speech ("you know", "kind of", "someone's going to be using", the same point said twice). Never drop a technical word, number or anything that changes the meaning.
+- The names of customers, companies, utilities and people, and every price or amount of money, even inside a rule or a story: write "a customer" or "the contact" instead. This comes before keeping everything. Keep brand and product names: customers use brands as the word for the product.
+- What they said to the interviewer about the interview itself.
+
+Length: as long as it takes to keep everything above, and no longer. Short sentences; a few "- " lines under a label when they gave several separate points.
+
+Keywords: one line, "Keywords:" followed by every name, term, nickname, abbreviation and phrase a customer might use for this category and its products, each once, separated by commas. Only words they used: never a term you made up or combined, and never one they corrected or took back. Their answer to a question about keywords goes only into this line, never under a label of its own."""
 
 # Answers a question from the summaries: the test of whether they are useful.
 ASK = """You answer questions about Tallman's product categories using only the knowledge given: every category's name and product types, and notes on some categories (team members' interview summaries, or a category story written from interviews and research). Tallman distributes utility line tools and equipment.
 
-- Start with one line: "Category: " followed by the category it points to, exactly as written in the knowledge, or "none". Then the answer.
+- Start with these three lines, then the answer:
+Category: the category it points to most, named exactly as in the knowledge, without any part after "›"; or none.
+Product type: the one product type of that category it points to, named exactly as in that category's product types; or none when it doesn't point to one in particular.
+Words: the customer's own words in the question that point there, copied exactly from the question, separated by " | "; or none.
 - Answer only from the knowledge given. If it doesn't cover the question, say so plainly; never guess or add knowledge of your own.
 - When the question is what a customer said or asked for, say which category or categories it points to and why, quoting the matching words. If it fits no category, say so.
 - Say which notes each point comes from (whose summary, or the category story). When they differ, say so.
@@ -321,22 +379,25 @@ Keywords: rubber goods, rubber gloves, gloves, lineman gloves, hot gloves, insul
 PROMPTS = {"interviewer": SYSTEM, "summary": SUMMARY, "story": STORY, "ask": ASK}
 
 
-async def write(system: str, user: str, *, model: str, max_tokens: int = 6000) -> str:
+async def write(system: str, user: str, *, model: str, max_tokens: int = 6000, purpose: str = "write") -> str:
     """Plain text from the model: a summary, or an answer from summaries."""
-    async with httpx.AsyncClient(timeout=180) as client:
-        r = await client.post(f"{OPENROUTER}/chat/completions", headers=_headers(), json={
-            "model": model,
-            "temperature": 0.2,
-            # Room for the thinking too: some models can't turn it off, and it counts against max_tokens.
-            "max_tokens": max_tokens,
-            "reasoning": {"effort": "low"},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        })
-    if r.is_error:
-        raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
-    text = (r.json()["choices"][0]["message"].get("content") or "").strip()
-    if not text:
-        raise RuntimeError("The model returned no text")
+    async with _metered(purpose, model) as read:
+        async with httpx.AsyncClient(timeout=180) as client:
+            r = await client.post(f"{OPENROUTER}/chat/completions", headers=_headers(), json={
+                "model": model,
+                "temperature": 0.2,
+                # Room for the thinking too: some models can't turn it off, and it counts against max_tokens.
+                "max_tokens": max_tokens,
+                "reasoning": {"effort": "low"},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "usage": {"include": True},
+            })
+        read(r)
+        if r.is_error:
+            raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
+        text = (r.json()["choices"][0]["message"].get("content") or "").strip()
+        if not text:
+            raise RuntimeError("The model returned no text")
     return text
 
 
@@ -391,22 +452,26 @@ async def transcribe(data: bytes, fmt: str, vocabulary: list[str], model: str) -
     }
     if vocabulary:
         body["prompt"] = "Vocabulary: " + ", ".join(vocabulary)
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(f"{OPENROUTER}/audio/transcriptions", headers=_headers(), json=body)
-    if r.is_error:
-        raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
+    async with _metered("speech_to_text", model, audio_bytes=len(data)) as read:
+        async with httpx.AsyncClient(timeout=90) as client:
+            r = await client.post(f"{OPENROUTER}/audio/transcriptions", headers=_headers(), json=body)
+        read(r)
+        if r.is_error:
+            raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
     text = (r.json().get("text") or "").strip()
     return "" if echoes_vocabulary(text, vocabulary) else text
 
 
 async def speak(text: str, model: str, voice: str) -> bytes:
     """The interviewer's voice in voice mode: mp3 bytes for the text."""
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(
-            f"{OPENROUTER}/audio/speech",
-            headers=_headers(),
-            json={"model": model, "voice": voice, "input": text, "response_format": "mp3"},
-        )
-    if r.is_error:
-        raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
+    async with _metered("voice", model, chars=len(text)) as read:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(
+                f"{OPENROUTER}/audio/speech",
+                headers=_headers(),
+                json={"model": model, "voice": voice, "input": text, "response_format": "mp3"},
+            )
+        read(r)
+        if r.is_error:
+            raise RuntimeError(f"OpenRouter {r.status_code}: {r.text[:300]}")
     return r.content

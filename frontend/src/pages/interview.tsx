@@ -7,7 +7,9 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   MicIcon,
+  PlusIcon,
   SquareIcon,
+  XIcon,
 } from "lucide-react"
 import {
   lazy,
@@ -58,9 +60,12 @@ import {
   api,
   ApiError,
   brandHex,
+  errorText,
+  fmtDate,
   prettyName,
   textOf,
   type ChatMessage,
+  type Note,
   type ReadbackItem,
   type SessionView,
 } from "@/lib/api"
@@ -133,7 +138,7 @@ function Interview({ view }: { view: SessionView }) {
       }),
     [view.id]
   )
-  const { messages, sendMessage, status, error, regenerate } =
+  const { messages, setMessages, sendMessage, status, error, regenerate } =
     useChat<ChatMessage>({
       id: view.id,
       messages: view.messages,
@@ -142,10 +147,15 @@ function Interview({ view }: { view: SessionView }) {
 
   const [initialIds] = useState(() => new Set(view.messages.map((m) => m.id)))
   const [confirmed, setConfirmed] = useState(false)
+  /** The note typed at the read-back just now, shown on the finished screen. */
+  const [saved, setSaved] = useState<Note | null>(null)
   const [transcribing, setTranscribing] = useState(false)
   const [typedClips, setClips] = useState<Clip[]>([])
   const [text, setText] = useDraft(view.id)
   const [voice, setVoice] = useState(false)
+  /** Set while they add to their latest answer: the addition's id, kept across retries so it's saved once. */
+  const [addId, setAddId] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
 
   /** Save the recording and turn it into text. Null when it couldn't be sent. */
   const upload = async (blob: Blob, ms: number): Promise<Clip | null> => {
@@ -180,10 +190,24 @@ function Interview({ view }: { view: SessionView }) {
   })
 
   const lastAssistant = messages.findLast((m) => m.role === "assistant")
-  const firstAssistant = messages.find((m) => m.role === "assistant")
+  // The greeting opens this sitting, below any earlier ones.
+  const firstAssistant = messages.find(
+    (m) => m.role === "assistant" && !m.metadata?.earlier
+  )
+  // Each message's sitting; messages sent from this page carry none and belong with the one before.
+  const sittings: string[] = []
+  for (const m of messages)
+    sittings.push(m.metadata?.sitting ?? sittings.at(-1) ?? "")
+  const manySittings = new Set(sittings.filter(Boolean)).size > 1
+  const lastAnswer = messages.findLast((m) => m.role === "user")
   const kind = lastAssistant?.metadata?.kind
-  const waiting = status === "submitted" || status === "streaming"
+  const waiting = status === "submitted" || status === "streaming" || adding
   const finished = kind === "done" || confirmed
+  // Finished here: the notes from before plus the one just saved. Reopened: the server's list has them all.
+  const notes = [
+    ...(lastAssistant?.metadata?.notes ?? []),
+    ...(kind !== "done" && saved ? [saved] : []),
+  ]
   const progress = messages.findLast((m) => m.metadata?.progress)?.metadata
     ?.progress
   const pct =
@@ -210,15 +234,11 @@ function Interview({ view }: { view: SessionView }) {
 
   /** Send the typed answer, or (from voice mode) the given text and recordings. */
   const send = (action: Action, over?: { text: string; clips: Clip[] }) => {
+    if (addId && !over) return void (action === "answer" && addMore())
     const body = (over?.text ?? text).trim()
     const clips = over?.clips ?? typedClips
     if (action === "answer" && !body) return
-    const stt =
-      clips
-        .map((c) => c.text)
-        .filter(Boolean)
-        .join(" ")
-        .trim() || null
+    const stt = sttOf(clips)
     sendMessage({
       text:
         action === "answer"
@@ -229,14 +249,7 @@ function Interview({ view }: { view: SessionView }) {
       metadata: {
         kind: "answer",
         action,
-        input_mode:
-          action === "answer"
-            ? !clips.length
-              ? "typed"
-              : stt && body === stt
-                ? "voice"
-                : "mixed"
-            : null,
+        input_mode: action === "answer" ? modeOf(body, clips) : null,
         audio_ids: clips.map((c) => c.audio_id),
         stt_text: action === "answer" ? stt : null,
       },
@@ -244,6 +257,47 @@ function Interview({ view }: { view: SessionView }) {
     if (over) return
     setText("")
     setClips([])
+  }
+
+  /** Add the box's words to their latest answer; the interviewer then reads the whole answer again. */
+  const addMore = async () => {
+    const body = text.trim()
+    if (!body || !addId) return
+    setAdding(true)
+    try {
+      const r = await api<{ answer: string; message: ChatMessage }>(
+        `/sessions/${view.id}/add`,
+        {
+          json: {
+            id: addId,
+            text: body,
+            input_mode: modeOf(body, typedClips),
+            audio_ids: typedClips.map((c) => c.audio_id),
+            stt_text: sttOf(typedClips),
+          },
+        }
+      )
+      // Their bubble shows the whole answer; the question that was waiting gives way to the one now on the table.
+      setMessages((ms) => {
+        const out = ms.map((m) =>
+          m === lastAnswer
+            ? { ...m, parts: [{ type: "text" as const, text: r.answer }] }
+            : m
+        )
+        const i = out.findLastIndex((m) => m.role === "assistant")
+        if (i >= 0 && out[i].id !== r.message.id) out[i] = r.message
+        return out
+      })
+      setText("")
+      setClips([])
+      setAddId(null)
+    } catch (e) {
+      toast.error(errorText(e, "Couldn’t add that. Try again."), {
+        description: "Your words are still in the box.",
+      })
+    } finally {
+      setAdding(false)
+    }
   }
 
   const wrapUp = async () => {
@@ -282,11 +336,18 @@ function Interview({ view }: { view: SessionView }) {
           </Button>
           <div className="min-w-0 flex-1 text-center">
             <div className="truncate text-sm font-medium tracking-tight">
-              {view.title}
+              {prettyName(view.title)}
             </div>
-            {view.subcategories.length > 0 ? (
-              <div className="truncate text-[11px] text-faint">
-                {view.subcategories.slice(0, 3).map(prettyName).join(" · ")}
+            {/* Which part of the catalog this is: one subcategory and the category it sits in, or all of a category. */}
+            {view.parent ? (
+              <div className="truncate text-xs text-muted-foreground">
+                in <span className="text-foreground/80">{view.parent}</span>
+              </div>
+            ) : isCategory ? (
+              <div className="truncate text-xs text-muted-foreground">
+                Whole category
+                {view.subcategories.length > 0 &&
+                  ` · ${view.subcategories.length} subcategor${view.subcategories.length === 1 ? "y" : "ies"}`}
               </div>
             ) : (
               <div className="font-mono text-[11px] text-faint">
@@ -317,7 +378,7 @@ function Interview({ view }: { view: SessionView }) {
         <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport>
             <MessageScrollerContent className="mx-auto w-full max-w-2xl gap-8 px-5 pt-10 pb-10 sm:px-6">
-              {messages.map((m) => {
+              {messages.map((m, i) => {
                 const k = m.metadata?.kind
                 if (
                   m.role === "assistant" &&
@@ -325,24 +386,58 @@ function Interview({ view }: { view: SessionView }) {
                 )
                   return null
                 const isNew = !initialIds.has(m.id)
-                return (
+                const newSitting =
+                  manySittings &&
+                  !!sittings[i] &&
+                  sittings[i] !== sittings[i - 1]
+                return [
+                  newSitting && (
+                    <MessageScrollerItem
+                      key={`sitting-${sittings[i]}`}
+                      messageId={`sitting-${sittings[i]}`}
+                    >
+                      <SittingLine at={sittings[i]} />
+                    </MessageScrollerItem>
+                  ),
                   <MessageScrollerItem
                     key={m.id}
                     messageId={m.id}
                     scrollAnchor={m.role === "user"}
                   >
                     {m.role === "user" ? (
-                      <Answer m={m} animate={isNew} />
+                      <Answer
+                        m={m}
+                        animate={isNew}
+                        adding={m === lastAnswer && !!addId}
+                        onAdd={
+                          m === lastAnswer &&
+                          !m.metadata?.earlier &&
+                          kind === "question" &&
+                          !waiting &&
+                          !addId &&
+                          !error &&
+                          (m.metadata?.action ?? "answer") === "answer"
+                            ? () => setAddId(crypto.randomUUID())
+                            : undefined
+                        }
+                      />
                     ) : k === "readback" ? (
                       <Readback
                         items={m.metadata?.readback ?? []}
+                        notes={m.metadata?.notes ?? []}
                         onConfirm={async (edit) => {
                           const r = await api<{ ok: boolean }>(
                             `/sessions/${view.id}/confirm`,
                             { json: { edit } }
                           ).catch(() => ({ ok: false }))
-                          if (r.ok) setConfirmed(true)
-                          else toast.error("Couldn’t save. Try again.")
+                          if (!r.ok)
+                            return void toast.error("Couldn’t save. Try again.")
+                          if (edit.trim())
+                            setSaved({
+                              text: edit.trim(),
+                              at: new Date().toISOString(),
+                            })
+                          setConfirmed(true)
                         }}
                       />
                     ) : (
@@ -355,8 +450,8 @@ function Interview({ view }: { view: SessionView }) {
                         greeting={m === firstAssistant ? greeting : null}
                       />
                     )}
-                  </MessageScrollerItem>
-                )
+                  </MessageScrollerItem>,
+                ]
               })}
               {waiting && (
                 <MessageScrollerItem messageId="waiting">
@@ -374,7 +469,7 @@ function Interview({ view }: { view: SessionView }) {
               )}
               {finished && (
                 <MessageScrollerItem messageId="done">
-                  <Done next={view.next} />
+                  <Done next={view.next} notes={notes} />
                 </MessageScrollerItem>
               )}
               {error && (
@@ -409,9 +504,15 @@ function Interview({ view }: { view: SessionView }) {
           waiting={waiting}
           transcribing={transcribing}
           optional={!!lastAssistant?.metadata?.optional}
+          closing={
+            !!lastAssistant?.metadata?.closing &&
+            lastAssistant.metadata.turn_type === "main"
+          }
           rec={rec}
           onSend={send}
           onVoice={() => setVoice(true)}
+          adding={!!addId}
+          onCancelAdd={() => setAddId(null)}
         />
       )}
       {voice && (
@@ -485,11 +586,13 @@ function Question(p: {
   const step =
     md?.kind !== "question"
       ? ""
-      : md.turn_type === "main" && md.progress
-        ? `Question ${Math.min(md.progress.done + 1, md.progress.total)} of ${md.progress.total}`
-        : md.turn_type === "follow_up"
-          ? "Follow-up"
-          : "A little more"
+      : md.turn_type === "main" && md.closing
+        ? "Before we finish"
+        : md.turn_type === "main" && md.progress
+          ? `Question ${Math.min(md.progress.done + 1, md.progress.total)} of ${md.progress.total}`
+          : md.turn_type === "follow_up"
+            ? "Follow-up"
+            : "A little more"
   return (
     <Message align="start">
       <MessageContent className="gap-4">
@@ -527,7 +630,19 @@ function Question(p: {
   )
 }
 
-function Answer({ m, animate }: { m: ChatMessage; animate: boolean }) {
+function Answer({
+  m,
+  animate,
+  adding,
+  onAdd,
+}: {
+  m: ChatMessage
+  animate: boolean
+  /** The box is adding to this answer now. */
+  adding?: boolean
+  /** Shown under their latest answer while the next question waits. */
+  onAdd?: () => void
+}) {
   const action = m.metadata?.action ?? "answer"
   const text = textOf(m)
   // A button press keeps its small marker; their own words read like any answer.
@@ -553,14 +668,29 @@ function Answer({ m, animate }: { m: ChatMessage; animate: boolean }) {
     <Message align="end" className={cn(animate && "animate-rise")}>
       <MessageContent>
         <Bubble variant="secondary" align="end" className="max-w-[88%]">
-          <BubbleContent className="rounded-2xl rounded-br-md px-4 py-3 text-[15px] whitespace-pre-wrap">
+          <BubbleContent
+            className={cn(
+              "rounded-2xl rounded-br-md px-4 py-3 text-[15px] whitespace-pre-wrap transition-shadow duration-200",
+              adding && "ring-2 ring-brand/40"
+            )}
+          >
             {text}
           </BubbleContent>
         </Bubble>
-        {(spoken || caption) && (
+        {(spoken || caption || onAdd) && (
           <span className="flex items-center justify-end gap-1 pr-1 text-[11px] text-faint">
             {spoken && <MicIcon className="size-3" />}
             {[spoken && "spoken", caption].filter(Boolean).join(" · ")}
+            {onAdd && (
+              <button
+                type="button"
+                onClick={onAdd}
+                className="-my-2 ml-1 inline-flex h-10 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-muted-foreground transition-[color,scale] duration-150 hover:text-foreground active:scale-[0.96]"
+              >
+                <PlusIcon className="size-3.5" />
+                Add more
+              </button>
+            )}
           </span>
         )}
       </MessageContent>
@@ -575,9 +705,14 @@ function Composer(p: {
   waiting: boolean
   transcribing: boolean
   optional: boolean
+  /** "Anything else?": Skip reads as "That's all", and there is nothing not to know. */
+  closing: boolean
   rec: ReturnType<typeof useRecorder>
   onSend: (a: Action) => void
   onVoice: () => void
+  /** Adding to their latest answer: the words go there instead of answering the question. */
+  adding: boolean
+  onCancelAdd: () => void
 }) {
   const hasText = !!p.text.trim()
   const canSend = hasText && !p.busy
@@ -585,6 +720,23 @@ function Composer(p: {
     <div className="shrink-0 bg-gradient-to-t from-background from-70% to-transparent pt-3 pb-4">
       <div className="mx-auto max-w-2xl px-3 sm:px-4">
         <InputGroup className="h-auto rounded-[1.75rem] border-0 bg-card p-2 shadow-card has-disabled:bg-card has-disabled:opacity-100 has-[textarea:focus-visible]:ring-3 has-[textarea:focus-visible]:ring-foreground/10 dark:bg-card">
+          {p.adding && (
+            <div className="flex w-full items-center gap-2 pl-3">
+              <PlusIcon className="size-4 shrink-0 text-brand" />
+              <span className="flex-1 text-sm font-medium">
+                Adding to your last answer
+              </span>
+              <InputGroupButton
+                size="sm"
+                className="h-10 rounded-full px-3 text-muted-foreground"
+                disabled={p.waiting}
+                onClick={p.onCancelAdd}
+              >
+                <XIcon />
+                Cancel
+              </InputGroupButton>
+            </div>
+          )}
           {p.rec.recording ? (
             <div
               className="flex min-h-24 w-full items-center gap-4 px-3"
@@ -610,8 +762,15 @@ function Composer(p: {
               }}
               rows={3}
               autoFocus
-              aria-label="Your answer"
-              placeholder="Type your answer, or tap Talk and say it"
+              key={p.adding ? "adding" : "answer"}
+              aria-label={
+                p.adding ? "What to add to your answer" : "Your answer"
+              }
+              placeholder={
+                p.adding
+                  ? "Type what you’d like to add, or tap the mic and say it"
+                  : "Type your answer, or tap Talk and say it"
+              }
               className="max-h-[40dvh] min-h-24 px-3 pt-2 text-base leading-relaxed placeholder:text-faint md:text-base"
             />
           )}
@@ -632,20 +791,29 @@ function Composer(p: {
           <InputGroupAddon align="block-end" className="gap-1 px-0 pb-0">
             <InputGroupButton
               size="sm"
-              className="h-11 rounded-full px-3 text-muted-foreground"
+              className={cn(
+                "h-11 rounded-full px-3 text-muted-foreground",
+                p.adding && "hidden"
+              )}
               disabled={p.busy}
               onClick={() => p.onSend("skip")}
             >
-              {p.optional ? "Skip (optional)" : "Skip"}
+              {p.closing
+                ? "That’s all"
+                : p.optional
+                  ? "Skip (optional)"
+                  : "Skip"}
             </InputGroupButton>
-            <InputGroupButton
-              size="sm"
-              className="h-11 rounded-full px-3 text-muted-foreground"
-              disabled={p.busy}
-              onClick={() => p.onSend("dont_know")}
-            >
-              I don’t know
-            </InputGroupButton>
+            {!p.closing && !p.adding && (
+              <InputGroupButton
+                size="sm"
+                className="h-11 rounded-full px-3 text-muted-foreground"
+                disabled={p.busy}
+                onClick={() => p.onSend("dont_know")}
+              >
+                I don’t know
+              </InputGroupButton>
+            )}
             <span className="flex-1" />
             {hasText && (
               <span className="mr-2 hidden items-center gap-1 text-xs text-faint sm:flex">
@@ -675,12 +843,14 @@ function Composer(p: {
             {/* One button, two jobs: a spoken conversation when the box is empty, send when it has text. */}
             <button
               type="button"
-              disabled={hasText ? !canSend : p.busy}
+              disabled={hasText ? !canSend : p.busy || p.adding}
               onClick={() => (hasText ? p.onSend("answer") : p.onVoice())}
               aria-label={
-                hasText
-                  ? "Send answer"
-                  : "Talk: have a spoken conversation with the interviewer"
+                p.adding
+                  ? "Add to your answer"
+                  : hasText
+                    ? "Send answer"
+                    : "Talk: have a spoken conversation with the interviewer"
               }
               title={hasText ? "Send" : "Talk it through, hands-free"}
               className="flex h-11 shrink-0 items-center justify-center rounded-full bg-primary px-3 text-primary-foreground transition-[opacity,scale] duration-150 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 active:scale-[0.96] disabled:opacity-25"
@@ -712,6 +882,50 @@ function Composer(p: {
       </div>
     </div>
   )
+}
+
+/** Where a sitting on this part starts: its day and time, between the earlier conversation and the next. */
+function SittingLine({ at }: { at: string }) {
+  const d = new Date(at)
+  const days = Math.round(
+    (new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) /
+      86_400_000
+  )
+  const time = d.toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  })
+  const label =
+    days === 0
+      ? `Today, ${time}`
+      : days === 1
+        ? `Yesterday, ${time}`
+        : fmtDate(at)
+  return (
+    <div
+      role="separator"
+      aria-label={`Sitting from ${label}`}
+      className="flex items-center gap-3 text-xs text-faint tabular-nums"
+    >
+      <span className="h-px flex-1 bg-border" />
+      {label}
+      <span className="h-px flex-1 bg-border" />
+    </div>
+  )
+}
+
+/** What speech-to-text heard in these recordings, before any edits. */
+const sttOf = (clips: Clip[]) =>
+  clips
+    .map((c) => c.text)
+    .filter(Boolean)
+    .join(" ")
+    .trim() || null
+
+/** Typed, spoken (sent exactly as heard) or both. */
+const modeOf = (body: string, clips: Clip[]) => {
+  const stt = sttOf(clips)
+  return !clips.length ? "typed" : stt && body === stt ? "voice" : "mixed"
 }
 
 /** Cross-fade two icons with scale + blur; both stay mounted so the exit animates too. */
@@ -752,11 +966,32 @@ function IconSwap({
   )
 }
 
+/** The person's own notes on this part, each with when it was saved, so they can see every one was kept. */
+function Notes({ notes, title }: { notes: Note[]; title: string }) {
+  return (
+    <div className="flex w-full flex-col gap-2 text-left">
+      <div className="text-sm font-medium">{title}</div>
+      {notes.map((n, i) => (
+        <figure key={i} className="rounded-2xl bg-muted px-4 py-3">
+          <blockquote className="text-[15px] leading-relaxed whitespace-pre-wrap">
+            {n.text}
+          </blockquote>
+          <figcaption className="mt-1 text-xs text-muted-foreground">
+            Saved {fmtDate(n.at)}
+          </figcaption>
+        </figure>
+      ))}
+    </div>
+  )
+}
+
 function Readback({
   items,
+  notes,
   onConfirm,
 }: {
   items: ReadbackItem[]
+  notes: Note[]
   onConfirm: (edit: string) => Promise<void>
 }) {
   const [edit, setEdit] = useState("")
@@ -774,7 +1009,7 @@ function Readback({
       <CardContent className="flex flex-col gap-6 px-6 sm:px-8">
         {items.map((it, i) => (
           <div
-            key={it.question_id}
+            key={`${it.question_id}-${i}`}
             className="animate-rise"
             style={{ "--i": Math.min(i, 6) } as React.CSSProperties}
           >
@@ -804,6 +1039,7 @@ function Readback({
             ))}
           </div>
         ))}
+        {notes.length > 0 && <Notes notes={notes} title="Your notes so far" />}
         <Textarea
           value={edit}
           onChange={(e) => setEdit(e.target.value)}
@@ -834,7 +1070,7 @@ function Readback({
   )
 }
 
-function Done({ next }: { next: SessionView["next"] }) {
+function Done({ next, notes }: { next: SessionView["next"]; notes: Note[] }) {
   const navigate = useNavigate()
   const [busy, setBusy] = useState(false)
   return (
@@ -846,8 +1082,18 @@ function Done({ next }: { next: SessionView["next"] }) {
         Saved. Thank you.
       </h2>
       <p className="-mt-2 max-w-sm text-[15px] text-pretty text-muted-foreground">
-        Every answer is stored. Come back any time to do more.
+        {notes.length > 0
+          ? "Every answer and note is stored, and the project team reads every note. Come back any time to do more."
+          : "Every answer is stored. Come back any time to do more."}
       </p>
+      {notes.length > 0 && (
+        <div className="w-full max-w-md">
+          <Notes
+            notes={notes}
+            title={notes.length === 1 ? "Your note" : "Your notes"}
+          />
+        </div>
+      )}
       <div className="mt-2 flex flex-col items-center gap-2 sm:flex-row">
         {next && (
           <Button

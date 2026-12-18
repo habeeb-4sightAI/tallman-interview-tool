@@ -16,7 +16,8 @@ GROUPS = [
     {"id": "say", "title": "What the interviewer says",
      "note": "Fixed sentences. The AI words its own reflections and follow-ups; these cover everything else.", "fields": [
          {"key": "say.greeting_category", "label": "Greeting in a category", "type": "text", "placeholders": NAMES,
-          "hint": "Shown at the top of a category sitting. {title} is the category name.",
+          "hint": "Shown at the top of a category sitting. {title} is the category name; for a subcategory, it "
+                  "names both, as in “Carabiners in Fall Protection”.",
           "default": "Hi {first_name}. Let’s talk about {title}."},
          {"key": "say.greeting_general", "label": "Greeting in a general section", "type": "text", "placeholders": NAMES,
           "hint": "Shown at the top of a general interview section. {title} is the section title, starting lowercase.",
@@ -44,6 +45,22 @@ GROUPS = [
           "default": "Let's leave that one for now."},
          {"key": "say.bye", "label": "Goodbye", "type": "text",
           "hint": "Said when they want to stop for now.", "default": "Sure. Everything is saved. Come back any time."},
+         {"key": "say.key_attribute", "label": "A key attribute", "type": "text",
+          "placeholders": ["{category}", "{attribute}"],
+          "hint": "Asked once per key attribute of a subcategory (from the key attributes sheet), after the category "
+                  "questions. {category} is the subcategory name, {attribute} one key attribute as written in the sheet.",
+          "default": "For {category}, one thing you pin down with the customer is “{attribute}”. Why does it matter, "
+                     "what are the usual answers, and what goes wrong when it’s missed?"},
+         {"key": "say.anything_else", "label": "Anything else, before the read-back", "type": "text",
+          "placeholders": ["{category}"],
+          "hint": "Asked in a category once its questions are done. Whatever they bring up gets follow-ups as usual. "
+                  "{category} is the category name.",
+          "default": "Before we finish: is there anything else about {category} you’d like to add? Another type, "
+                     "a topic we haven’t covered, anything you think matters."},
+         {"key": "say.anything_else_again", "label": "Anything else, asked again", "type": "text",
+          "placeholders": ["{category}"],
+          "hint": "Asked after they talked about something new, until they say that’s all.",
+          "default": "Anything else about {category}? Another type or topic?"},
          {"key": "say.readback", "label": "Before the read-back", "type": "text",
           "hint": "Said above their answers at the end of a part.", "default": "Here is what you told me. Did I get that right?"},
          {"key": "say.done", "label": "Part finished", "type": "text",
@@ -101,6 +118,9 @@ GROUPS = [
          "hint": "Questions back, small talk and the like before the interview moves on.", "default": 2},
         {"key": "limit.long_words", "label": "Words that are always an answer", "type": "number", "min": 5, "max": 200,
          "hint": "Anything longer is saved as an answer, whatever the AI calls it.", "default": 25},
+        {"key": "limit.more_rounds", "label": "Rounds of “anything else?”", "type": "number", "min": 0, "max": 10,
+         "hint": "In a category, the most times the interviewer asks for anything else before the read-back. "
+                 "0 turns it off.", "default": 5},
         {"key": "limit.memory_words", "label": "Earlier conversation the AI remembers", "type": "number", "min": 0, "max": 20000,
          "hint": "In words. Each turn the AI sees this part of the interview up to this many words, newest first; "
                  "older words are left out, never lost. 0 turns its memory off.", "default": 4000},

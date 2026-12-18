@@ -16,11 +16,14 @@ export type Home = {
   first_visit: boolean
   last_active_at: string | null
   sections: { id: string; title: string; status: Status }[]
+  /** Each category: the whole-category interview's status, and its subcategories (each its own interview). */
   categories: {
     id: string
     name: string
-    subcategories: string[]
     status: Status
+    /** The category's row: done once any part of it is done, started once any part is. */
+    state: Status["state"]
+    subcategories: { id: string; name: string; status: Status }[]
   }[]
   resume: {
     session_id: string
@@ -53,18 +56,28 @@ export type ReadbackItem = {
   }[]
 }
 
+/** A note the person typed at a read-back, shown back to them so they can see it was kept. */
+export type Note = { text: string; at: string }
+
 /** Metadata on each chat message (AI SDK UIMessage metadata). */
 export type Meta = {
   kind: "question" | "readback" | "done" | "stop" | "answer"
   turn_type?: "main" | "follow_up" | "more_detail"
+  /** The "anything else?" question (and its follow-ups) at the end of a category. Missing from older servers. */
+  closing?: boolean
   question_id?: string
   optional?: boolean
   progress?: { done: number; total: number }
   readback?: ReadbackItem[]
+  /** On "readback" and "done": this person's notes on this part, oldest first. Missing from older servers. */
+  notes?: Note[]
   action?: "answer" | "skip" | "dont_know" | "aside"
   input_mode?: "typed" | "voice" | "mixed" | null
   audio_ids?: string[]
   stt_text?: string | null
+  /** When the sitting this message belongs to started; `earlier` when that is not the sitting open now. */
+  sitting?: string
+  earlier?: boolean
 }
 
 export type ChatMessage = UIMessage<Meta>
@@ -77,6 +90,8 @@ export type SessionView = {
   next: { section: string; title: string } | null
   first_name: string
   subcategories: string[]
+  /** The category a subcategory sits in; null otherwise. Missing from older servers. */
+  parent?: string | null
   messages: ChatMessage[]
   /** Already filled in by the server; null when the person has no name. Missing from older servers. */
   greeting?: string | null
@@ -135,9 +150,11 @@ export type Overview = {
     over25: number | null
   }[]
   part_a: number
+  /** A subcategory's name starts with its category's: "Cover Up › Rubber Line Hose". */
   categories: {
     id: string
     name: string
+    parent_id: string | null
     started: number
     done: number
     answers: number
@@ -302,8 +319,18 @@ export type CategorySummaries = {
   } | null
 }
 
+/** One side of an Ask answer: where the question points ("none" = no category), and the answer itself. */
+export type AskSide = {
+  category: string | null
+  /** A product type (subcategory) of that category, when it points to one. */
+  product_type: string | null
+  /** The customer's own words that point there, each found in the question. */
+  words: string[]
+  text: string
+}
+
 /** POST /admin/ask: the same question answered from the summaries and from the stories (null = none written). */
-export type AskAnswer = { summaries: string | null; stories: string | null }
+export type AskAnswer = { summaries: AskSide | null; stories: AskSide | null }
 
 export type SettingField = {
   key: string
@@ -353,6 +380,16 @@ export async function api<T>(
   return res.json() as Promise<T>
 }
 
+/** The server's own sentence from a JSON `{ detail }` error, or the fallback. */
+export const errorText = (e: unknown, fallback: string) => {
+  try {
+    const detail = e instanceof ApiError && JSON.parse(e.message).detail
+    return typeof detail === "string" ? detail : fallback
+  } catch {
+    return fallback
+  }
+}
+
 export const textOf = (m: ChatMessage) =>
   m.parts.map((p) => (p.type === "text" ? p.text : "")).join("")
 
@@ -365,23 +402,46 @@ export const fmtDate = (iso: string | null) =>
     : "–"
 
 /** Orb colors are canvas fills, so they need concrete hex values (brand, light and dark). */
-/** Catalog names arrive in capitals ("FULL BODY HARNESS"). Title-case them for reading; real abbreviations stay as they are. */
+/** Catalog names arrive in capitals ("FULL BODY HARNESS"). Title-case them for reading; real abbreviations stay as they are.
+ * A name someone already wrote in mixed case ("PVC Sheeting") is left as written. */
 const ABBREVIATIONS = new Set(["ACSR", "CU/AL", "PPE", "LED", "URD"])
 const SMALL = new Set(["and", "of", "the", "for", "in", "on"])
 export const prettyName = (name: string) =>
-  name
-    .split(" ")
-    .map((w, i) =>
-      ABBREVIATIONS.has(w.toUpperCase())
-        ? w.toUpperCase()
-        : i > 0 && SMALL.has(w.toLowerCase())
-          ? w.toLowerCase()
-          : w.replace(
-              /[^-/]+/g,
-              (part) =>
-                part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()
-            )
-    )
-    .join(" ")
+  name !== name.toUpperCase()
+    ? name
+    : name
+        .split(" ")
+        .map((w, i) =>
+          ABBREVIATIONS.has(w.toUpperCase())
+            ? w.toUpperCase()
+            : i > 0 && SMALL.has(w.toLowerCase())
+              ? w.toLowerCase()
+              : w.replace(
+                  /[^-/]+/g,
+                  (part) =>
+                    part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()
+                )
+        )
+        .join(" ")
+
+/** "Fall Protection › CARABINERS" → "Fall Protection › Carabiners". */
+export const prettyPath = (name: string) =>
+  name.split(" › ").map(prettyName).join(" › ")
 
 export const brandHex = () => "#C4161C"
+
+/** GET /admin/categories: every category with its subcategories, from the key attributes sheet. */
+export type CategoryTree = {
+  id: string
+  name: string
+  subcategories: {
+    id: string
+    name: string
+    interview: boolean
+    key_attributes: string
+    notes: string
+    /** Answers given in it, and by how many people. */
+    answers: number
+    people: number
+  }[]
+}[]

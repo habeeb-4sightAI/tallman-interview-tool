@@ -44,6 +44,8 @@ STICKS = ("It's all the insulated fiberglass sticks linemen use to work on energ
 GLOVES = "Lineman gloves, class 2s, hot gloves, insulating gloves, and for line hose they say snakes."
 STORY = ["last time", "take me through", "earlier"]
 ATTRS = "What are the most important attributes when choosing a product in this category?"
+EXPLAIN_C = "Explain this category in your own words: what are the products used for, and who buys them?"
+BLOCKS, ANCHORING = {"name": "Blocks"}, {"name": "Anchoring"}
 CRIMPERS = {"name": "Crimpers", "subcategories": ["11 TON CRIMPERS", "12 TON CRIMPERS", "15 TON CRIMPERS", "6 TON CRIMPERS"]}  # a story probe, or the stray "Earlier, ...", on a what-do-they-call-it question
 
 # (latest words, question on the table, expected kind, extra: main question / thread / category / thin)
@@ -114,6 +116,15 @@ CASES = [
     ("Size mostly.", ATTRS, "answer", {"category": CRIMPERS, "thin": True, "never": [" ton", "tons", "tonnage"]}),
     ("The force it puts out, and the die for the connector.", ATTRS, "answer",
      {"category": CRIMPERS, "never": [" ton", "tons", "tonnage"]}),
+    # Wide before deep (Rick, Blocks and Anchoring): several kinds named -> how to tell them apart, never "pick one";
+    # a specific answer -> not deeper into the same point ("never_ask": words only the follow-up must not use).
+    ("There are rigging blocks, clipping blocks, handline blocks, block and tackle, and stringing blocks. They're all a "
+     "sheave on an axle in a frame, with different working loads.", EXPLAIN_C, "answer",
+     {"category": BLOCKS, "never_ask": ["most", "start with"]}),
+    ("Whether or not it gets used is usually called out in the job specs.",
+     "What decides whether one of those styles gets used on a given job?", "answer",
+     {"main": ATTRS, "category": ANCHORING, "thread": [(ATTRS, "Digital or a shear pin style, and they're not always used.")],
+      "never_ask": ["who writes", "who usually writes", "who puts"]}),
 ]
 
 
@@ -139,6 +150,7 @@ async def main() -> int:
         if isinstance(out, str):
             out = {"kind": "ERROR", "say": out, "follow_up": "", "fact": ""}
         named = [w for w in extra.get("never", []) if w.lower() in f"{out['say']} {out['follow_up']}".lower()]
+        named += [w for w in extra.get("never_ask", []) if w.lower() in out["follow_up"].lower()]
         asked = [question] + [q for q, _ in extra.get("thread", [])]
         if out["follow_up"] and any(same_question(out["follow_up"], q) for q in asked):
             named.append("a repeated question")

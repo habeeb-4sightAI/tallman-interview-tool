@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -20,12 +21,13 @@ from pydantic import BaseModel, Field
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from . import admin, ai, auth, invites, settings  # noqa: E402
+from . import admin, ai, auth, invites, logbook, settings  # noqa: E402
 from . import db as D  # noqa: E402
 from . import interview as I  # noqa: E402
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("api")
+ai.on_usage = logbook.usage  # every AI call goes to the usage log
 
 
 @asynccontextmanager
@@ -37,6 +39,47 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Tallman Discovery", lifespan=lifespan)
 
+CHANGES = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def audit_log(request: Request, call_next):
+    """Every change (and every data download) goes to the audit log: who, what, the result, how long.
+    Failures also go to the error log, with the traceback when something broke."""
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    box = logbook.begin()  # also gives the AI usage records of this request their actor
+    # Speaking a line changes nothing; downloads are kept because they take data out.
+    audited = (request.method in CHANGES and not path.endswith("/speech")) or path == "/api/admin/export"
+    body = None
+    # Answers are already saved in full with their turn; other JSON bodies are kept, secrets hidden.
+    if audited and "json" in request.headers.get("content-type", "") and not path.endswith(("/chat", "/add")):
+        body = logbook.body_for_log(await request.body())
+    t0 = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        ms = round((time.monotonic() - t0) * 1000)
+        log.exception("%s %s broke after %d ms (by %s)", request.method, path, ms, box["actor"])
+        if audited:
+            await logbook.audit({"action": _route_name(request), "method": request.method, "path": path,
+                                 "status": 500, "ms": ms, "body": body, "error": "server error"})
+        raise
+    ms = round((time.monotonic() - t0) * 1000)
+    if response.status_code >= 500:
+        log.warning("%s %s returned %s after %d ms (by %s)", request.method, path, response.status_code, ms, box["actor"])
+    if audited:
+        await logbook.audit({"action": _route_name(request), "method": request.method, "path": path,
+                             "query": str(request.url.query) or None, "status": response.status_code, "ms": ms,
+                             "body": body})
+    return response
+
+
+def _route_name(request: Request) -> str | None:
+    route = request.scope.get("route")
+    return getattr(route, "name", None)
+
 
 # ── Interviewee sign-in ──────────────────────────────────────
 
@@ -45,6 +88,7 @@ async def current_rep(tallman_session: str = Cookie("")) -> dict:
     rep = await auth.rep_for(tallman_session)
     if not rep:
         raise HTTPException(401, "Please sign in")
+    logbook.as_actor("rep", rep["_id"])
     return rep
 
 
@@ -83,6 +127,7 @@ async def setup(token: str, body: SetupIn, request: Request, response: Response)
     rep = await I.rep_by_token(token)
     if not rep:
         raise HTTPException(404, "Unknown invite link")
+    logbook.as_actor("rep", rep["_id"])
     if rep.get("password_hash"):
         raise HTTPException(409, "This link has already been used. Sign in instead.")
     email = body.email.strip()
@@ -114,6 +159,7 @@ async def sign_in(body: SignInIn, request: Request, response: Response):
         if reason == "locked":
             raise HTTPException(429, "Too many wrong tries. Wait 10 minutes and try again.")
         raise HTTPException(401, "That email and password don’t match")
+    logbook.as_actor("rep", rep["_id"])
     _set_session_cookie(response, request, await auth.start_session(rep["_id"]))
     return {"ok": True}
 
@@ -149,6 +195,7 @@ async def start_session(body: StartIn, rep: dict = Depends(current_rep)):
             raise HTTPException(400, "Pick a category")
         category_id = body.category_id
     s = await I.open_session(rep, body.section, category_id, body.revisit)
+    logbook.note(session_id=s["_id"], section=body.section, category_id=category_id, revisit=body.revisit)
     return {"session_id": s["_id"]}
 
 
@@ -180,6 +227,8 @@ async def chat(body: ChatIn, found=Depends(current_session)):
     m = body.message
     if m.action == "answer" and not m.text.strip():
         raise HTTPException(400, "Empty answer")
+    logbook.note(session_id=found[1]["_id"], question_id=(found[1].get("pending") or {}).get("question_id"),
+                 answer=m.action, words=I.word_count(m.text) if m.action == "answer" else 0, input_mode=m.input_mode)
     cfg = await settings.load()
     s, reply = await I.answer(found[1], m.model_dump(), cfg)
     nxt = reply or await I.question_message(s, cfg)
@@ -197,6 +246,29 @@ async def chat(body: ChatIn, found=Depends(current_session)):
         media_type="text/event-stream",
         headers={"x-vercel-ai-ui-message-stream": "v1", "Cache-Control": "no-cache"},
     )
+
+
+class AddIn(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    text: str = Field(min_length=1, max_length=50_000)
+    input_mode: Literal["typed", "voice", "mixed"] | None = None
+    audio_ids: list[str] = Field(default_factory=list, max_length=50)
+    stt_text: str | None = Field(default=None, max_length=100_000)
+
+
+@app.post("/api/sessions/{session_id}/add")
+async def add_more(body: AddIn, found=Depends(current_session)):
+    """More words for their latest answer. Returns the whole answer and the question now on the table."""
+    if not body.text.strip():
+        raise HTTPException(400, "Nothing to add")
+    s = found[1]
+    logbook.note(session_id=s["_id"])
+    cfg = await settings.load()
+    turn = await I.add_more(s, body.model_dump(), cfg)
+    if not turn:
+        raise HTTPException(409, "You can only add to your latest answer, while the next question is waiting.")
+    s = await D.db.sessions.find_one({"_id": s["_id"]}) or s
+    return {"answer": turn["answer_text"], "message": await I.question_message(s, cfg)}
 
 
 MAX_AUDIO = 20 * 1024 * 1024
@@ -230,9 +302,11 @@ async def upload_audio(audio: UploadFile, duration_ms: int = Form(0), found=Depe
         # Words to spell right. Short on purpose: a long list gets read back on silent audio.
         if s["category_id"]:
             cat = await D.db.categories.find_one({"_id": s["category_id"]}) or {}
-            terms = ["Tallman", cat.get("name", "")] + cat.get("subcategories", [])[:20]
+            top = cat.get("parent_id") or s["category_id"]  # the category and its subcategories
+            terms = ["Tallman"] + [c["name"] async for c in D.db.categories.find(
+                {"$or": [{"_id": top}, {"parent_id": top}]}, {"name": 1}).sort("order", 1)][:21]
         else:
-            terms = ["Tallman"] + [c["name"] async for c in D.db.categories.find({}, {"name": 1})]
+            terms = ["Tallman"] + [c["name"] async for c in D.db.categories.find({"parent_id": None}, {"name": 1})]
         text = await ai.transcribe(data, ai.audio_format(mime), terms, stt)
         return {"audio_id": str(file_id), "text": text}
     except Exception as e:  # noqa: BLE001
@@ -259,6 +333,7 @@ async def speech(body: SpeechIn, found=Depends(current_session)):
 @app.post("/api/sessions/{session_id}/pause")
 async def pause(found=Depends(current_session)):
     await I.pause(found[1])
+    logbook.note(session_id=found[1]["_id"])
     return {"ok": True}
 
 
@@ -272,6 +347,7 @@ async def confirm(body: ConfirmIn, found=Depends(current_session)):
     if s["status"] == "complete" or s.get("pending"):
         return {"ok": False}
     await I.confirm(s, body.edit)
+    logbook.note(session_id=s["_id"], note_words=I.word_count(body.edit))
     return {"ok": True}
 
 
@@ -287,6 +363,7 @@ def require_admin(tallman_admin: str = Cookie("")) -> None:
     expected = _admin_cookie()
     if not expected or not hmac.compare_digest(tallman_admin, expected):
         raise HTTPException(401, "Admin only")
+    logbook.as_actor("admin")
 
 
 class LoginIn(BaseModel):
@@ -298,6 +375,7 @@ async def admin_login(body: LoginIn, response: Response):
     key = os.environ.get("ADMIN_KEY", "")
     if not key or not hmac.compare_digest(body.key, key):
         raise HTTPException(401, "Wrong key")
+    logbook.as_actor("admin")
     response.set_cookie("tallman_admin", _admin_cookie(), httponly=True, samesite="strict", max_age=60 * 60 * 24 * 14)
     return {"ok": True}
 
@@ -309,6 +387,18 @@ async def admin_logout(response: Response):
 
 
 adm = [Depends(require_admin)]
+
+
+async def _note_name(collection: str, q: dict, field: str) -> None:
+    """Before a removal: what is being removed, by name, for the audit log."""
+    doc = await D.db[collection].find_one(q, {field: 1}, sort=[("_id", -1)])
+    logbook.note(name=doc.get(field) if doc else None)
+
+
+@app.get("/api/admin/activity", dependencies=adm)
+async def admin_activity(days: int = 30):
+    """AI usage by purpose over the last `days` days, and the latest changes."""
+    return await admin.activity(max(1, min(days, 365)))
 
 
 @app.get("/api/admin/overview", dependencies=adm)
@@ -415,7 +505,9 @@ async def admin_edit_person(rep_id: str, body: PersonEditIn):
 @app.delete("/api/admin/reps/{rep_id}", dependencies=adm)
 async def admin_remove_person(rep_id: str):
     """Removes the person and everything of theirs (answers, sittings, recordings) and signs them out."""
+    await _note_name("reps", {"_id": rep_id}, "name")
     deleted = await admin.remove_rep(rep_id)
+    logbook.note(deleted=deleted)
     if deleted is None:
         raise HTTPException(404, "Not found")
     return {"ok": True, "deleted": deleted}
@@ -428,6 +520,34 @@ class CategoriesIn(BaseModel):
 @app.post("/api/admin/categories", dependencies=adm)
 async def admin_add_categories(body: CategoriesIn):
     return {"added": await admin.add_categories([n[:120] for n in body.names])}
+
+
+@app.get("/api/admin/categories", dependencies=adm)
+async def admin_categories():
+    """Every category with its subcategories: whether each is interviewed, its key attributes and notes."""
+    return await admin.category_list()
+
+
+@app.post("/api/admin/categories/{category_id}/subcategories", dependencies=adm)
+async def admin_add_subcategories(category_id: str, body: CategoriesIn):
+    added = await admin.add_subcategories(category_id, [n[:120] for n in body.names])
+    if added is None:
+        raise HTTPException(404, "Not found")
+    return {"added": added}
+
+
+class SubcategoryIn(BaseModel):
+    interview: bool
+    key_attributes: str = Field(max_length=4000)
+    notes: str = Field(max_length=4000)
+
+
+@app.put("/api/admin/subcategories/{category_id}", dependencies=adm)
+async def admin_edit_subcategory(category_id: str, body: SubcategoryIn):
+    """Whether people are interviewed on this subcategory, and its key attributes and notes from the sheet."""
+    if not await admin.edit_subcategory(category_id, body.interview, body.key_attributes, body.notes):
+        raise HTTPException(404, "Not found")
+    return {"ok": True}
 
 
 class CategoryIn(BaseModel):
@@ -444,9 +564,13 @@ async def admin_rename_category(category_id: str, body: CategoryIn):
 @app.delete("/api/admin/categories/{category_id}", dependencies=adm)
 async def admin_remove_category(category_id: str):
     """Removes the category and everything every person recorded in it."""
+    logbook.note(name=await I.full_name(category_id))
     deleted = await admin.remove_category(category_id)
+    logbook.note(deleted=deleted)
     if deleted is None:
         raise HTTPException(404, "Not found")
+    if isinstance(deleted, tuple):
+        raise HTTPException(*deleted)
     return {"ok": True, "deleted": deleted}
 
 
@@ -524,7 +648,9 @@ async def admin_edit_question(question_id: str, body: QuestionEditIn):
 @app.delete("/api/admin/question-bank/{question_id}", dependencies=adm)
 async def admin_remove_question(question_id: str):
     """Deletes a question nobody has been asked; one with answers is kept but no longer asked."""
+    await _note_name("questions", {"question_id": question_id}, "text")
     deleted = await admin.remove_question(question_id)
+    logbook.note(deleted=deleted)
     if deleted is None:
         raise HTTPException(404, "Not found")
     return {"ok": True, "deleted": deleted}
@@ -584,6 +710,7 @@ async def admin_rename_section(section_id: str, body: SectionIn):
 
 @app.delete("/api/admin/sections/{section_id}", dependencies=adm)
 async def admin_remove_section(section_id: str):
+    await _note_name("sections", {"_id": section_id}, "title")
     if err := await admin.remove_section(section_id):
         raise HTTPException(*err)
     return {"ok": True}
