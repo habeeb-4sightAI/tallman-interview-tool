@@ -332,6 +332,7 @@ export function AdminOverview() {
   if (!o) return <Spinner className="mt-10 text-muted-foreground" />
 
   const signedUp = o.rows.filter((r) => r.password_set_at).length
+  const tops = o.categories.filter((c) => !c.parent_id)
   // Whoever was active last comes first: that is who the reviewer looks for.
   const people = [...o.rows].sort(
     (a, b) =>
@@ -360,9 +361,9 @@ export function AdminOverview() {
           <div className="flex flex-wrap items-center justify-between gap-4 px-5 pt-5 pb-4">
             <div>
               <h2 className="font-heading text-2xl">People</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Who has done what. Open a person to see every category they
-                worked in.
+              <p className="mt-1 text-sm text-pretty text-muted-foreground">
+                Who has done what. Each tick is one of the {tops.length}{" "}
+                categories; open a person to see them by name.
               </p>
             </div>
             <Button
@@ -403,6 +404,7 @@ export function AdminOverview() {
                     r={r}
                     partA={o.part_a}
                     subCounts={o.sub_counts}
+                    tops={tops}
                     open={open.has(r.id)}
                     onToggle={() => toggle(r.id)}
                     onInvite={() => setInviting(r)}
@@ -649,8 +651,88 @@ const byCategory = (cats: Worked[]) => {
 const groupDone = (g: WorkGroup) =>
   (g.self?.done ?? true) && g.subs.every((x) => x.done)
 
-const STATUS_DOT = (done: boolean) =>
-  cn("size-1.5 shrink-0 rounded-full", done ? "bg-ok" : "bg-brand")
+type Progress = "done" | "going" | "none"
+const STATE: Record<Progress, { label: string; tick: string; pill: string }> = {
+  done: { label: "Finished", tick: "bg-ok", pill: "bg-ok-soft text-ok-deep" },
+  going: {
+    label: "In progress",
+    tick: "bg-brand",
+    pill: "bg-brand-soft text-brand-deep",
+  },
+  none: {
+    label: "Not started",
+    tick: "bg-foreground/12",
+    pill: "bg-muted text-muted-foreground",
+  },
+}
+
+const stateOf = (g: WorkGroup | undefined): Progress =>
+  !g ? "none" : groupDone(g) ? "done" : "going"
+
+/** One tick per item, in order, coloured by progress; each names itself on hover. */
+function Ticks({
+  items,
+  label,
+  fill,
+  className,
+}: {
+  items: { id: string; name: string | null; state: Progress }[]
+  label: string
+  /** Share a fixed width (one line however many there are) instead of a fixed tick size. */
+  fill?: boolean
+  className?: string
+}) {
+  return (
+    <div
+      role="img"
+      aria-label={label}
+      className={cn(
+        "flex",
+        fill ? "gap-[2px]" : "flex-wrap gap-[3px]",
+        className
+      )}
+    >
+      {items.map((x) => (
+        <span
+          key={x.id}
+          title={`${x.name ? `${prettyName(x.name)}: ` : ""}${STATE[x.state].label}`}
+          className={cn(
+            "h-3.5 rounded-full",
+            fill ? "min-w-0 flex-1" : "w-1",
+            STATE[x.state].tick
+          )}
+        />
+      ))}
+    </div>
+  )
+}
+
+function StatePill({ state }: { state: Progress }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex h-6 shrink-0 items-center rounded-full px-2 text-xs font-medium whitespace-nowrap",
+        STATE[state].pill
+      )}
+    >
+      {STATE[state].label}
+    </span>
+  )
+}
+
+/** What the tick colours mean. */
+function TickKey() {
+  return (
+    <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      {(["done", "going", "none"] as const).map((k) => (
+        <span key={k} className="flex items-center gap-1.5">
+          <span className={cn("h-3 w-1 rounded-full", STATE[k].tick)} />
+          {STATE[k].label}
+        </span>
+      ))}
+    </span>
+  )
+}
 
 /** What a person did last, in words: "Finished Blocks", "Paused General interview · About you". */
 const latestText = (l: Person["latest"]) =>
@@ -661,6 +743,7 @@ function PersonRow({
   r,
   partA,
   subCounts,
+  tops,
   open,
   onToggle,
   onInvite,
@@ -671,6 +754,7 @@ function PersonRow({
   r: Person
   partA: number
   subCounts: Record<string, number>
+  tops: { id: string; name: string }[]
   open: boolean
   onToggle: () => void
   onInvite: () => void
@@ -681,7 +765,10 @@ function PersonRow({
   const navigate = useNavigate()
   const signedUp = !!r.password_set_at
   const groups = byCategory(r.categories)
-  const finished = groups.filter(groupDone).length
+  const byId = new Map(groups.map((g) => [g.id, g]))
+  const ticks = tops.map((t) => ({ ...t, state: stateOf(byId.get(t.id)) }))
+  const finished = ticks.filter((t) => t.state === "done").length
+  const going = ticks.filter((t) => t.state === "going").length
   const copyLink = async () => {
     await navigator.clipboard.writeText(
       `${location.origin}/i/${r.invite_token}`
@@ -707,7 +794,7 @@ function PersonRow({
                 e.stopPropagation()
                 onToggle()
               }}
-              className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="relative grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition-[background-color,color,scale] after:absolute after:-inset-1 hover:bg-muted hover:text-foreground active:scale-[0.96]"
             >
               <ChevronRightIcon
                 className={cn(
@@ -770,37 +857,21 @@ function PersonRow({
             </div>
           )}
         </TableCell>
-        <TableCell className="min-w-64 whitespace-normal">
-          {groups.length === 0 ? (
-            <span className="text-muted-foreground">None yet</span>
-          ) : (
-            <>
-              <div className="flex flex-wrap gap-1.5">
-                {groups.slice(0, 2).map((g) => (
-                  <span
-                    key={g.id}
-                    className="inline-flex max-w-36 items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs"
-                  >
-                    <span className={STATUS_DOT(groupDone(g))} />
-                    <span className="truncate">{prettyName(g.name)}</span>
-                    {g.subs.length > 0 && (
-                      <span className="text-muted-foreground">
-                        +{g.subs.length}
-                      </span>
-                    )}
-                  </span>
-                ))}
-                {groups.length > 2 && (
-                  <span className="inline-flex items-center rounded-full px-1.5 py-1 text-xs text-muted-foreground">
-                    +{groups.length - 2} more
-                  </span>
-                )}
-              </div>
-              <div className="mt-1 text-xs text-muted-foreground">
-                {finished} of {groups.length} finished
-              </div>
-            </>
-          )}
+        <TableCell className="w-60">
+          <div className="text-sm">
+            <span className="font-medium">{finished}</span>
+            <span className="text-muted-foreground">
+              {" "}
+              of {tops.length} finished
+              {going > 0 && ` · ${going} in progress`}
+            </span>
+          </div>
+          <Ticks
+            items={ticks}
+            fill
+            className="mt-1.5 w-52"
+            label={`${finished} of ${tops.length} categories finished, ${going} in progress`}
+          />
         </TableCell>
         <TableCell className="text-right">
           {r.answers}
@@ -878,6 +949,7 @@ function PersonRow({
               partA={partA}
               groups={groups}
               subCounts={subCounts}
+              total={tops.length}
             />
           </TableCell>
         </TableRow>
@@ -892,87 +964,128 @@ function PersonWork({
   partA,
   groups,
   subCounts,
+  total,
 }: {
   r: Person
   partA: number
   groups: WorkGroup[]
   subCounts: Record<string, number>
+  total: number
 }) {
   const to = (c: string) => `/admin/rep/${r.id}?c=${encodeURIComponent(c)}`
   const box =
-    "flex flex-col gap-2 rounded-2xl bg-card p-3.5 whitespace-normal shadow-card transition-shadow hover:ring-1 hover:ring-foreground/10"
+    "group/card flex flex-col gap-2.5 rounded-2xl bg-card p-4 whitespace-normal shadow-card transition-shadow hover:ring-1 hover:ring-foreground/10"
+  const title = (name: string, state: Progress) => (
+    <span className="flex items-start justify-between gap-3">
+      <span className="min-w-0 leading-snug font-medium text-balance">
+        {name}
+      </span>
+      <StatePill state={state} />
+    </span>
+  )
+  const general: Progress =
+    r.sections_done >= partA && partA > 0
+      ? "done"
+      : r.sections_started
+        ? "going"
+        : "none"
   return (
-    <div className="grid animate-rise gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      <Link to={to("general")} className={box}>
-        <span className="flex items-center justify-between gap-2">
-          <span className="font-medium">General interview</span>
-          <ChevronRightIcon className="size-4 text-muted-foreground" />
-        </span>
-        <Meter
-          done={r.sections_done}
-          total={partA}
-          label={`${r.sections_done} of ${partA} sections`}
-        />
-      </Link>
-      {groups.map((g) => {
-        const answers =
-          (g.self?.answers ?? 0) + g.subs.reduce((n, x) => n + x.answers, 0)
-        const last = [g.self, ...g.subs]
-          .map((x) => x?.last_at ?? "")
-          .sort()
-          .at(-1)
-        return (
-          <Link key={g.id} to={to(g.id)} className={box}>
-            <span className="flex items-center justify-between gap-2">
-              <span className="flex min-w-0 items-center gap-2">
-                <span className={STATUS_DOT(groupDone(g))} />
-                <span className="truncate font-medium">
-                  {prettyName(g.name)}
-                </span>
-              </span>
-              <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-            </span>
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {[
-                g.self
-                  ? g.self.done
-                    ? "Finished"
-                    : "In progress"
-                  : "Subcategories only",
-                plural(answers, "answer"),
-                last && shortDate(last),
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </span>
-            {(subCounts[g.id] ?? 0) > 0 && (
+    <div className="flex animate-rise flex-col gap-4 pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+        <p className="text-sm text-pretty">
+          <span className="font-medium">{r.name}</span>{" "}
+          <span className="text-muted-foreground">
+            worked in {groups.length} of {total} categories. Open one to read
+            the answers.
+          </span>
+        </p>
+        <TickKey />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <Link to={to("general")} className={box}>
+          {title("General interview", general)}
+          <Meter
+            done={r.sections_done}
+            total={partA}
+            label={`${r.sections_done} of ${partA} sections`}
+          />
+        </Link>
+        {groups.map((g) => {
+          const answers =
+            (g.self?.answers ?? 0) + g.subs.reduce((n, x) => n + x.answers, 0)
+          const last = [g.self, ...g.subs]
+            .map((x) => x?.last_at ?? "")
+            .sort()
+            .at(-1)
+          const subTotal = subCounts[g.id] ?? 0
+          const subTicks = [
+            ...g.subs.map((x) => ({
+              id: x.id,
+              name: x.name,
+              state: (x.done ? "done" : "going") as Progress,
+            })),
+            ...Array.from(
+              { length: Math.max(0, subTotal - g.subs.length) },
+              (_, i) => ({
+                id: `rest-${i}`,
+                name: null,
+                state: "none" as Progress,
+              })
+            ),
+          ]
+          return (
+            <Link key={g.id} to={to(g.id)} className={box}>
+              {title(prettyName(g.name), stateOf(g))}
               <span className="text-xs text-muted-foreground tabular-nums">
-                {g.subs.length} of {subCounts[g.id]}{" "}
-                {subCounts[g.id] === 1 ? "subcategory" : "subcategories"}{" "}
-                answered
+                {[
+                  !g.self && "Subcategories only",
+                  plural(answers, "answer"),
+                  last && `last ${shortDate(last)}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
-            )}
-            {g.subs.length > 0 && (
-              <ul className="flex flex-col gap-1 border-t border-border/70 pt-2">
-                {g.subs.map((x) => (
-                  <li
-                    key={x.id}
-                    className="flex items-center gap-2 text-sm text-muted-foreground"
-                  >
-                    <span className={STATUS_DOT(x.done)} />
-                    <span className="min-w-0 flex-1 truncate text-foreground">
-                      {prettyName(x.name)}
+              {subTotal > 0 && (
+                <div className="flex flex-col gap-2 border-t border-border/70 pt-2.5">
+                  <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                    <span>Subcategories</span>
+                    <span className="tabular-nums">
+                      {g.subs.length} of {subTotal} answered
                     </span>
-                    <span className="shrink-0 text-xs tabular-nums">
-                      {x.answers}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Link>
-        )
-      })}
+                  </div>
+                  <Ticks
+                    items={subTicks}
+                    label={`${g.subs.length} of ${subTotal} subcategories answered`}
+                  />
+                  {g.subs.length > 0 && (
+                    <ul className="flex flex-col gap-1">
+                      {g.subs.map((x) => (
+                        <li
+                          key={x.id}
+                          className="flex items-center gap-2 text-sm"
+                        >
+                          <span
+                            className={cn(
+                              "h-3 w-1 shrink-0 rounded-full",
+                              STATE[x.done ? "done" : "going"].tick
+                            )}
+                          />
+                          <span className="min-w-0 flex-1 truncate">
+                            {prettyName(x.name)}
+                          </span>
+                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {plural(x.answers, "answer")}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </Link>
+          )
+        })}
+      </div>
     </div>
   )
 }
@@ -2063,7 +2176,7 @@ function SittingCard({ s, i }: { s: Sitting; i: number }) {
         <span className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
           <Badge
             variant="secondary"
-            className={s.status === "complete" ? "text-ok" : undefined}
+            className={s.status === "complete" ? "text-ok-deep" : undefined}
           >
             {s.status === "complete"
               ? "Confirmed"
@@ -2227,7 +2340,9 @@ export function AdminCompare() {
       )}
       {current && (
         <div className="mt-8">
-          <div className="font-mono text-xs text-faint">{current.id}</div>
+          <div className="font-mono text-xs text-muted-foreground">
+            {current.id}
+          </div>
           <p className="mt-1 max-w-3xl font-heading text-[1.7rem] leading-[1.22] tracking-[-0.012em] text-balance">
             {current.text}
           </p>
@@ -2282,7 +2397,7 @@ export function TurnView({
     <div className={main ? undefined : "border-l-2 pl-4 sm:ml-1 sm:pl-5"}>
       {!(main && hideMainQuestion) && (
         <>
-          <div className="flex items-center gap-2 text-[11px] text-faint">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-muted-foreground">
               {main
                 ? t.question_id
@@ -2308,13 +2423,13 @@ export function TurnView({
         {answered || aside ? (
           t.answer_text
         ) : (
-          <span className="text-faint">
+          <span className="text-muted-foreground">
             {t.answer_status === "skipped" ? "Skipped" : "Didn’t know"}
             {t.answer_text && `: “${t.answer_text}”`}
           </span>
         )}
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint tabular-nums">
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
         {answered && !aside && <span>{t.answer_word_count} words</span>}
         {t.input_mode && (
           <span className="flex items-center gap-1">
@@ -2330,7 +2445,7 @@ export function TurnView({
       </div>
       {t.stt_text && t.stt_text !== t.answer_text && (
         <details className="mt-1.5 text-xs text-muted-foreground">
-          <summary className="cursor-pointer text-faint">
+          <summary className="cursor-pointer text-muted-foreground">
             What speech-to-text heard
           </summary>
           <p className="mt-1 whitespace-pre-wrap">{t.stt_text}</p>

@@ -369,7 +369,7 @@ function UsageCard({
               <TableRow key={u.purpose}>
                 <TableCell className="pl-5">
                   <div>{PURPOSE[u.purpose] ?? u.purpose}</div>
-                  <div className="font-mono text-[11px] text-faint">
+                  <div className="font-mono text-xs text-muted-foreground">
                     {u.models.join(", ")}
                   </div>
                 </TableCell>
@@ -657,7 +657,9 @@ function CallTable({
             </TableCell>
             <TableCell className="max-w-80 whitespace-normal">
               <div>{PURPOSE[u.purpose] ?? u.purpose}</div>
-              <div className="font-mono text-[11px] text-faint">{u.model}</div>
+              <div className="font-mono text-xs text-muted-foreground">
+                {u.model}
+              </div>
               {u.error && (
                 <div className="mt-1 font-mono text-xs break-words text-destructive">
                   {u.error}
@@ -700,7 +702,7 @@ function ResultBadge({
     <span
       className={cn(
         "inline-flex h-6 items-center rounded-full px-2 text-xs font-medium",
-        failed ? "bg-destructive/10 text-destructive" : "bg-ok/10 text-ok"
+        failed ? "bg-brand-soft text-brand-deep" : "bg-ok-soft text-ok-deep"
       )}
     >
       {children}
@@ -726,7 +728,8 @@ function Pager({
     onPage(n)
     window.scrollTo({ top: 0, behavior: "smooth" })
   }
-  const btn = "size-9 rounded-full text-muted-foreground"
+  const btn =
+    "relative size-9 rounded-full text-muted-foreground after:absolute after:-inset-0.5"
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm text-muted-foreground tabular-nums">
       <span>

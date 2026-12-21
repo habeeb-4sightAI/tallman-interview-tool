@@ -16,6 +16,7 @@
     --color-brand-soft: var(--brand-soft);
     --color-subtle: var(--subtle);
     --color-ok-soft: var(--ok-soft);
+    --color-ok-deep: var(--ok-deep);
     --color-rec: var(--rec);
     --color-ok: var(--ok);
     --color-faint: var(--faint);
@@ -101,6 +102,7 @@
     --rec: oklch(0.6 0.2 27);
     --ok: oklch(0.55 0.11 155);
     --ok-soft: oklch(0.945 0.019 157.9);
+    --ok-deep: oklch(0.45 0.09 155);              /* text on ok-soft: 6.1:1 */
     --faint: oklch(0.66 0.01 65);
 }
 

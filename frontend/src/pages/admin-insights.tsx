@@ -532,7 +532,7 @@ function ScopeDetail({ s }: { s: Extract<Stats, { summary: StatSummary }> }) {
                     </p>
                   </div>
                   <div className="shrink-0 text-right text-xs tabular-nums">
-                    <p className={p.done ? "text-ok" : "text-foreground"}>
+                    <p className={p.done ? "text-ok-deep" : "text-foreground"}>
                       {p.done
                         ? "Finished"
                         : general
