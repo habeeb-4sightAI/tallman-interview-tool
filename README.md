@@ -76,7 +76,7 @@ Transaction data, written as people use the tool:
 - `audio.files` / `audio.chunks`: the voice recordings (GridFS).
 - `auth_sessions`: who is signed in where; expired ones are removed by MongoDB.
 
-Logs, shown on the admin **Activity** screen (`logbook.py`):
+Logs, shown on the admin **Activity** screen (`logbook.py`), in two tabs (Changes, AI calls), 25 records a page, filtered by who, what, worked or failed, and text (`GET /api/admin/logs/{changes|ai}`); the filters stay in the address:
 
 - `audit`: every change anyone makes (every POST, PUT, PATCH and DELETE, and every data download): who (admin, a person, or not signed in), which endpoint, the result, how long it took, the JSON sent (passwords and keys hidden; answers are not copied, they are in `turns`) and what changed (`detail`, such as the name of what was removed, or the words added to an answer). Failures are also written to the server log, with the traceback when something broke.
 - `usage`: every AI call: what it was for (interviewer, speech to text, voice, summary, story, ask), the model, tokens in and out, the cost OpenRouter reports, the time, and the error when it failed.

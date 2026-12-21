@@ -381,10 +381,19 @@ with TestClient(app) as c:
                         ("put", "/api/admin/prompt")]:
         assert c.request(method, url, json={}).status_code == 401, (method, url)
     assert c.post("/api/admin/login", json={"key": "wrong"}).status_code == 401
-    assert c.post("/api/admin/login", json={"key": "selftest-key"}).status_code == 200
+    assert c.post("/api/admin/login", json={"key": " selftest-key\n"}).status_code == 200, "pasted spaces are ignored"
+    assert c.post("/api/admin/login", json={"key": "selftest-ke"}).status_code == 401
     o = c.get("/api/admin/overview").json()
     assert o["totals"]["people"] == 2 and o["rows"][0]["sections_done"] == 1 and o["rows"][0]["password_set_at"]
     assert "password_hash" not in json.dumps(o) and "login" not in o["rows"][0]
+    who = o["rows"][0]
+    assert who["answers"] >= who["answered"] and who["latest"]["title"] and who["latest"]["at"]
+    assert who["categories"] and all(x["answers"] >= 0 and "parent" in x for x in who["categories"])
+    tr = c.get(f"/api/admin/reps/{who['id']}").json()
+    assert tr["group_order"][0] == "general" and {s["group"] for s in tr["sessions"]} <= set(tr["group_order"])
+    assert all((s["group"] == "general") == (s["category_id"] is None) for s in tr["sessions"])
+    assert set(tr["subcategories"]) == {s["group"] for s in tr["sessions"]} - {"general"}
+    assert all(isinstance(v, list) for v in tr["subcategories"].values()) and isinstance(o["sub_counts"], dict)
     ins = o["insights"]
     assert ins["funnel"]["added"] == 2 and ins["funnel"]["started"] >= 1 and ins["funnel"]["signed_up"] >= 1
     assert ins["active_7d"] >= 1 and ins["answers_7d"] > 0 and ins["skipped"] >= 1
@@ -1382,9 +1391,25 @@ with TestClient(app) as c:
     a = c.get("/api/admin/activity?days=7").json()
     use = {u["purpose"]: u for u in a["usage"]}
     assert (use["ask"]["calls"], use["ask"]["cost"], use["ask"]["priced"], use["voice"]["failed"]) == (1, 0.002, 1, 1), use
-    assert a["errors"][0]["purpose"] == "voice" and a["errors"][0]["who"] == "Not signed in"
-    assert any(x["action"] == "add_more" and x["who"] == "Ada Adder" for x in a["changes"])
-    assert all("actor" not in x for x in a["changes"]) and noadm.get("/api/admin/activity").status_code == 401
+    assert a["changes"] >= a["changes_failed"] > 0 and noadm.get("/api/admin/activity").status_code == 401
+    # The logs a page at a time, filtered.
+    lg = c.get("/api/admin/logs/ai?days=7&result=failed").json()
+    assert lg["total"] == 1 and lg["items"][0]["purpose"] == "voice" and lg["items"][0]["who"] == "Not signed in"
+    assert {w["id"] for w in lg["who"]} == {"anon"} and {k["id"] for k in lg["what"]} == {"ask", "voice"}
+    assert c.get("/api/admin/logs/ai?days=7&result=ok").json()["items"][0]["purpose"] == "ask"
+    ch = c.get("/api/admin/logs/changes?days=7&what=add_more").json()
+    assert ch["total"] >= 1 and all(x["action"] == "add_more" for x in ch["items"])
+    assert any(x["who"] == "Ada Adder" for x in ch["items"]) and all("actor" not in x for x in ch["items"])
+    ada = next(x["who_id"] for x in ch["items"] if x["who"] == "Ada Adder")
+    assert all(x["who_id"] == ada for x in c.get(f"/api/admin/logs/changes?days=7&who={ada}").json()["items"])
+    allc = c.get("/api/admin/logs/changes?days=7").json()
+    assert allc["total"] == a["changes"] and len(allc["items"]) == min(25, allc["total"]) and allc["size"] == 25
+    last = -(-allc["total"] // 25)
+    assert c.get(f"/api/admin/logs/changes?days=7&page={last + 5}").json()["page"] == last, "past the end: last page"
+    bad = c.get("/api/admin/logs/changes?days=7&result=failed").json()
+    assert bad["total"] == a["changes_failed"] and all(x["status"] >= 400 for x in bad["items"])
+    assert c.get("/api/admin/logs/changes?days=7&q=no-such-thing.*").json()["total"] == 0, "search is plain text"
+    assert c.get("/api/admin/logs/other").status_code == 422 and noadm.get("/api/admin/logs/ai").status_code == 401
 
     # A restart undoes nothing.
     assert put({"say.repeat": "Sure thing."}).json()["ok"]

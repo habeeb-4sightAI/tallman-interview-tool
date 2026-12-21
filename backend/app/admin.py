@@ -166,13 +166,60 @@ async def stats(scope: str) -> dict | None:
             "sections_total": total, "parts": parts, "people": people}
 
 
+def _places(tree: list[dict]) -> dict[str, dict]:
+    """Category id -> where it sits: its own name, its top category, and its place in sheet order."""
+    out, n = {}, 0
+    for top in tree:
+        out[top["_id"]] = {"name": top["name"], "parent_id": None, "parent": None, "top": top["_id"], "order": n}
+        n += 1
+        for s in top["subs"]:
+            out[s["_id"]] = {"name": s["name"], "parent_id": top["_id"], "parent": top["name"], "top": top["_id"],
+                             "order": n}
+            n += 1
+    return out
+
+
+def _worked_in(mine: list[dict], done: set[str], places: dict[str, dict]) -> list[dict]:
+    """The categories one person has answered in, in sheet order: answers, last answer, finished or not."""
+    by: dict[str, list[dict]] = {}
+    for t in mine:
+        if t["category_id"]:
+            by.setdefault(t["category_id"], []).append(t)
+    by = {c: ts for c, ts in by.items() if any(t["turn_type"] == "main" for t in ts)}
+    gone = {"name": "Removed category", "parent_id": None, "parent": None, "order": 10**6}
+    rows = []
+    for cid, ts in by.items():
+        p = places.get(cid, gone)
+        last = max((_at(t) for t in ts), default=_EPOCH)
+        rows.append({"id": cid, "name": p["name"], "parent_id": p["parent_id"], "parent": p["parent"],
+                     "done": cid in done, "answers": sum(t["answer_status"] == "answered" for t in ts),
+                     "last_at": last if last > _EPOCH else None, "_order": p["order"]})
+    return [{k: v for k, v in r.items() if k != "_order"} for r in sorted(rows, key=lambda r: r["_order"])]
+
+
 async def overview() -> dict:
     reps = await D.db.reps.find().sort("created_at", 1).to_list()
     turns = await D.db.turns.find({}, {"question_text": 0, "answer_text": 0, "stt_text": 0}).to_list()
     confs = await D.db.confirmations.find({}, {"rep_id": 1, "section": 1, "category_id": 1}).to_list()
-    cats, _ = await _listed({t["category_id"] for t in turns})
+    sessions = {s["_id"]: s for s in await D.db.sessions.find(
+        {}, {"rep_id": 1, "category_id": 1, "section": 1, "status": 1, "started_at": 1}).to_list()}
+    cats, names = await _listed({t["category_id"] for t in turns})
+    tree = await category_tree()
+    places = _places(tree)
+    sec_title = {x["id"]: x["title"] for x in await part_a_sections()}
     threads = _thread_words(turns)
     part_a = len(await _asked_sections())
+
+    def latest(rep_id: str, mine: list[dict]) -> dict | None:
+        """What this person did last: the sitting of their newest answer, or else their newest sitting."""
+        t = max((t for t in mine if t.get("answered_at")), key=_at, default=None)
+        s = sessions.get(t["session_id"]) if t else max(
+            (s for s in sessions.values() if s["rep_id"] == rep_id), key=lambda s: s["started_at"], default=None)
+        if not s:
+            return None
+        title = (names.get(s["category_id"], "Removed category") if s["category_id"]
+                 else f"General interview · {sec_title.get(s['section'], s['section'])}")
+        return {"title": title, "status": s["status"], "at": _at(t) if t else s["started_at"]}
 
     rows = []
     for r in reps:
@@ -180,6 +227,7 @@ async def overview() -> dict:
         mains = [t for t in mine if t["turn_type"] == "main"]
         th = [t for t in threads if t["rep"] == r["_id"]]
         rconfs = [c for c in confs if c["rep_id"] == r["_id"]]
+        answered = [t for t in mine if t["answer_status"] == "answered"]
         rows.append({
             "id": r["_id"],
             "name": r["name"],
@@ -198,6 +246,10 @@ async def overview() -> dict:
             "answered": len(th),
             "avg_words": round(sum(t["words"] for t in th) / len(th)) if th else None,
             "over25": _pct(sum(t["words"] >= 25 for t in th), len(th)),
+            "answers": len(answered),
+            "voice": _pct(sum(bool(t.get("input_mode")) and t["input_mode"] != "typed" for t in answered), len(answered)),
+            "categories": _worked_in(mine, {c["category_id"] for c in rconfs if c["category_id"]}, places),
+            "latest": latest(r["_id"], mine),
         })
 
     answered = [t for t in turns if t["answer_status"] == "answered"]
@@ -206,6 +258,8 @@ async def overview() -> dict:
         "can_send_email": invites.can_send(),
         "rows": rows,
         "part_a": part_a,
+        # How many subcategories each category has, answered or not.
+        "sub_counts": {c["_id"]: len(c["subs"]) for c in tree},
         # Coverage: how many people have started and finished each category.
         "categories": [{
             "id": c["_id"], "name": c["name"], "parent_id": c.get("parent_id"),
@@ -394,17 +448,34 @@ async def rep_detail(rep_id: str) -> dict | None:
     sessions = await D.db.sessions.find({"rep_id": rep_id}).sort("started_at", -1).to_list()
     turns = await D.db.turns.find({"rep_id": rep_id}).sort("answered_at", 1).to_list()
     confs = await D.db.confirmations.find({"rep_id": rep_id}).to_list()
-    cat_name = full_names(await category_tree())
+    tree = await category_tree()
+    cat_name, places = full_names(tree), _places(tree)
     sec_title = {x["id"]: x["title"] for x in await part_a_sections()}
     lengths = await _audio_lengths(turns)
+
+    def where(s: dict) -> dict:
+        """The compartment a sitting files under: the general interview, or its top category (and subcategory)."""
+        if not s["category_id"]:
+            return {"group": "general", "group_name": "General interview", "sub_name": None}
+        p = places.get(s["category_id"])
+        if not p:
+            return {"group": s["category_id"], "group_name": "Removed category", "sub_name": None}
+        return {"group": p["top"], "group_name": p["parent"] or p["name"], "sub_name": p["name"] if p["parent"] else None}
+
     return {
         "name": rep["name"],
         "role": rep.get("role"),
         "email": rep.get("email"),
         "last_active_at": rep.get("last_active_at"),
+        "group_order": ["general", *(t["_id"] for t in tree)],
+        # Every subcategory of each category this person worked in, answered or not, in sheet order.
+        "subcategories": {t["_id"]: [{"id": x["_id"], "name": x["name"]} for x in t["subs"]]
+                          for t in tree if any(where(s)["group"] == t["_id"] for s in sessions)},
         "sessions": [
             {
                 "id": s["_id"],
+                **where(s),
+                "section": s.get("section"),
                 "title": cat_name.get(s["category_id"], "Category") if s["category_id"]
                 else f"{s['section']} · {sec_title.get(s['section'], s['section'])}",
                 "revisit": s.get("revisit", False),
@@ -937,8 +1008,8 @@ async def ask(question: str, category_id: str | None) -> dict | None:
 
 
 async def activity(days: int) -> dict:
-    """AI usage by purpose over the last `days` days (calls, failures, tokens, cost, time) and the latest 300 changes,
-    each with who made it."""
+    """The period at a glance: AI usage by purpose (calls, failures, tokens, cost, time) and how many changes and
+    failed requests. The records themselves come a page at a time from logs()."""
     since = D.now() - timedelta(days=days)
     cur = await D.db.usage.aggregate([
         {"$match": {"at": {"$gte": since}}},
@@ -956,20 +1027,69 @@ async def activity(days: int) -> dict:
         {"$sort": {"cost": -1, "calls": -1}},
     ])
     usage = [{"purpose": u.pop("_id"), **u, "ms": round(u["ms"] or 0)} for u in await cur.to_list()]
-    errors = await D.db.usage.find({"at": {"$gte": since}, "error": {"$ne": None}},
-                                   {"_id": 0, "at": 1, "purpose": 1, "model": 1, "error": 1, "actor": 1}
-                                   ).sort("at", -1).limit(20).to_list()
-    changes = await D.db.audit.find({}, {"_id": 0}).sort("at", -1).limit(300).to_list()
+    period = {"at": {"$gte": since}}
+    return {"days": days, "usage": usage,
+            "changes": await D.db.audit.count_documents(period),
+            "changes_failed": await D.db.audit.count_documents(period | {"status": {"$gte": 400}})}
+
+
+LOG_PAGE = 25
+
+
+def _who_id(actor: dict | None) -> str:
+    """An actor as one filter value: "admin", "anon" (not signed in), or the person's id."""
+    return "anon" if not actor else "admin" if actor["type"] == "admin" else actor.get("id") or "anon"
+
+
+def _who_match(who: str) -> dict:
+    return ({"actor": None} if who == "anon" else {"actor.type": "admin"} if who == "admin"
+            else {"actor.type": "rep", "actor.id": who})
+
+
+async def logs(kind: str, days: int, who: str, what: str, result: str, q: str, page: int) -> dict:
+    """One page of the change log (kind "changes", the audit collection) or the AI call log ("ai", usage), newest
+    first, filtered by who, what (the action or purpose), result ("ok" or "failed") and text. With the people and
+    kinds of record in the period, and how many of each, for the filter menus."""
+    changes = kind == "changes"
+    coll, field = (D.db.audit, "action") if changes else (D.db.usage, "purpose")
     names = {r["_id"]: r["name"] for r in await D.db.reps.find({}, {"name": 1}).to_list()}
 
-    def named(x: dict) -> dict:
-        """The record with its actor replaced by a name."""
-        actor = x.pop("actor", None)
-        x["who"] = ("Not signed in" if not actor else "Admin" if actor["type"] == "admin"
-                    else names.get(actor.get("id"), "Removed person"))
-        return x
+    def label(who_id: str) -> str:
+        return {"anon": "Not signed in", "admin": "Admin"}.get(who_id) or names.get(who_id, "Removed person")
 
-    return {"days": days, "usage": usage, "errors": [named(e) for e in errors], "changes": [named(c) for c in changes]}
+    period = {"at": {"$gte": D.now() - timedelta(days=days)}}
+    by_who: dict[str, int] = {}
+    for g in await (await coll.aggregate([{"$match": period}, {"$group": {"_id": "$actor", "n": {"$sum": 1}}}])).to_list():
+        w = _who_id(g["_id"])
+        by_who[w] = by_who.get(w, 0) + g["n"]
+    kinds = await (await coll.aggregate([{"$match": period}, {"$group": {"_id": f"${field}", "n": {"$sum": 1}}},
+                                         {"$sort": {"n": -1}}])).to_list()
+
+    match = dict(period)
+    if who:
+        match |= _who_match(who)
+    if what:
+        match[field] = what
+    if result in ("ok", "failed"):
+        failed = {"status": {"$gte": 400}} if changes else {"error": {"$ne": None}}
+        ok = {"status": {"$lt": 400}} if changes else {"error": None}
+        match |= failed if result == "failed" else ok
+    if q.strip():
+        rx = {"$regex": re.escape(q.strip()), "$options": "i"}
+        fields = ["path", "action", "detail.name", "error"] if changes else ["purpose", "model", "error"]
+        match["$or"] = [{f: rx} for f in fields]
+
+    total = await coll.count_documents(match)
+    page = min(page, max(1, -(-total // LOG_PAGE)))
+    items = await coll.find(match, {"_id": 0}).sort("at", -1).skip((page - 1) * LOG_PAGE).limit(LOG_PAGE).to_list()
+    for x in items:
+        x["who_id"] = _who_id(x.pop("actor", None))
+        x["who"] = label(x["who_id"])
+    return {
+        "kind": kind, "total": total, "page": page, "size": LOG_PAGE, "items": items,
+        "who": sorted(({"id": w, "label": label(w), "n": n} for w, n in by_who.items()), key=lambda x: -x["n"]),
+        "what": [{"id": k["_id"], "n": k["n"]} for k in kinds if k["_id"]],
+    }
 
 
 # ── Export ───────────────────────────────────────────────────

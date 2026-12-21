@@ -1,10 +1,12 @@
 import {
   ArrowLeftIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   Columns2Icon,
   CopyIcon,
+  CornerDownRightIcon,
   DownloadIcon,
   FileTextIcon,
   KeyRoundIcon,
@@ -13,6 +15,7 @@ import {
   MicIcon,
   MoreHorizontalIcon,
   PencilIcon,
+  PlusIcon,
   SendIcon,
   Trash2Icon,
   TriangleAlertIcon,
@@ -30,6 +33,7 @@ import {
 
 import { Logo } from "@/components/logo"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -88,6 +92,8 @@ import {
   brandHex,
   errorText,
   fmtDate,
+  prettyName,
+  prettyPath,
   type InvitePreview,
   type Overview,
   type RepDetail,
@@ -216,8 +222,12 @@ function SignIn({ onIn }: { onIn: () => void }) {
           try {
             await api("/admin/login", { json: { key } })
             onIn()
-          } catch {
-            toast.error("That key didn’t work")
+          } catch (err) {
+            toast.error(
+              err instanceof ApiError && err.status === 401
+                ? "That key didn’t work"
+                : "Couldn’t reach the server. Is the backend running?"
+            )
           } finally {
             setBusy(false)
           }
@@ -315,11 +325,25 @@ export function AdminOverview() {
   const [resetting, setResetting] = useState<Person | null>(null)
   const [editing, setEditing] = useState<Person | null>(null)
   const [removing, setRemoving] = useState<Removal | null>(null)
+  const [adding, setAdding] = useState<true | null>(null)
+  const [open, setOpen] = useState<Set<string>>(new Set())
   const [exportCat, setExportCat] = useState("")
 
   if (!o) return <Spinner className="mt-10 text-muted-foreground" />
 
   const signedUp = o.rows.filter((r) => r.password_set_at).length
+  // Whoever was active last comes first: that is who the reviewer looks for.
+  const people = [...o.rows].sort(
+    (a, b) =>
+      (b.last_active_at ?? "").localeCompare(a.last_active_at ?? "") ||
+      a.name.localeCompare(b.name)
+  )
+  const toggle = (id: string) =>
+    setOpen((s) => {
+      const next = new Set(s)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
 
   return (
     <main className="flex flex-col gap-10">
@@ -331,17 +355,26 @@ export function AdminOverview() {
         </p>
       </header>
 
-      <OverallStats o={o} />
-      <Breakdown o={o} />
-
-      <section className="animate-rise" style={rise(4)}>
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <h2 className="font-heading text-2xl">People</h2>
-          <AddPerson onAdded={reload} />
-        </div>
-        <Card className={cn(CARD, "mt-4 overflow-hidden py-0")}>
+      <section className="animate-rise" style={rise(1)}>
+        <Card className={cn(CARD, "gap-0 overflow-hidden py-0")}>
+          <div className="flex flex-wrap items-center justify-between gap-4 px-5 pt-5 pb-4">
+            <div>
+              <h2 className="font-heading text-2xl">People</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Who has done what. Open a person to see every category they
+                worked in.
+              </p>
+            </div>
+            <Button
+              className="h-10 rounded-full px-4 active:scale-[0.96]"
+              onClick={() => setAdding(true)}
+            >
+              <PlusIcon data-icon="inline-start" />
+              Add person
+            </Button>
+          </div>
           {o.rows.length === 0 ? (
-            <Empty>
+            <Empty className="border-t">
               <EmptyHeader>
                 <EmptyTitle>No one yet</EmptyTitle>
                 <EmptyDescription>
@@ -350,26 +383,28 @@ export function AdminOverview() {
               </EmptyHeader>
             </Empty>
           ) : (
-            <Table>
+            <Table className="border-t">
               <TableHeader>
-                <TableRow className="hover:bg-transparent">
-                  <TableHead className="h-11 pl-5">Person</TableHead>
-                  <TableHead>Status</TableHead>
+                <TableRow className="bg-muted/40 hover:bg-muted/40">
+                  <TableHead className="h-10 pl-5">Person</TableHead>
                   <TableHead>General interview</TableHead>
                   <TableHead>Categories</TableHead>
                   <TableHead className="text-right">Answers</TableHead>
-                  <TableHead>Last active</TableHead>
+                  <TableHead className="pl-6">Last active</TableHead>
                   <TableHead className="pr-4">
                     <span className="sr-only">Actions</span>
                   </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody className="tabular-nums">
-                {o.rows.map((r) => (
+                {people.map((r) => (
                   <PersonRow
                     key={r.id}
                     r={r}
                     partA={o.part_a}
+                    subCounts={o.sub_counts}
+                    open={open.has(r.id)}
+                    onToggle={() => toggle(r.id)}
                     onInvite={() => setInviting(r)}
                     onReset={() => setResetting(r)}
                     onEdit={() => setEditing(r)}
@@ -381,6 +416,9 @@ export function AdminOverview() {
           )}
         </Card>
       </section>
+
+      <OverallStats o={o} />
+      <Breakdown o={o} />
 
       <section
         className="grid animate-rise gap-6 lg:grid-cols-2"
@@ -405,7 +443,10 @@ export function AdminOverview() {
               className="w-full"
               options={[
                 { value: "", label: "All answers" },
-                ...o.categories.map((c) => ({ value: c.id, label: c.name })),
+                ...o.categories.map((c) => ({
+                  value: c.id,
+                  label: prettyPath(c.name),
+                })),
               ]}
             />
             <ExportButtons params={{ category_id: exportCat }} />
@@ -413,6 +454,17 @@ export function AdminOverview() {
         </Card>
       </section>
 
+      <ItemDialog item={adding} onClose={() => setAdding(null)}>
+        {() => (
+          <AddPerson
+            onClose={() => setAdding(null)}
+            onAdded={() => {
+              setAdding(null)
+              reload()
+            }}
+          />
+        )}
+      </ItemDialog>
       <InviteDialog
         person={inviting}
         onClose={() => setInviting(null)}
@@ -458,15 +510,23 @@ export function AdminOverview() {
   )
 }
 
-function AddPerson({ onAdded }: { onAdded: () => void }) {
+function AddPerson({
+  onClose,
+  onAdded,
+}: {
+  onClose: () => void
+  onAdded: () => void
+}) {
   const [name, setName] = useState("")
   const [email, setEmail] = useState("")
+  const [busy, setBusy] = useState(false)
   return (
     <form
-      className="flex flex-wrap gap-2"
+      className="contents"
       onSubmit={async (e) => {
         e.preventDefault()
         if (!name.trim()) return
+        setBusy(true)
         try {
           await api("/admin/reps", { json: { name, email } })
         } catch (err) {
@@ -476,37 +536,47 @@ function AddPerson({ onAdded }: { onAdded: () => void }) {
               : "Couldn’t add. Try again."
           )
           return
+        } finally {
+          setBusy(false)
         }
-        setName("")
-        setEmail("")
         onAdded()
         toast.success("Person added", {
           description: "Use Send invite in their row.",
         })
       }}
     >
-      <Input
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        placeholder="Name"
-        className="h-10 w-44 rounded-full px-4"
-        aria-label="Name"
-      />
-      <Input
-        value={email}
-        onChange={(e) => setEmail(e.target.value)}
-        type="email"
-        placeholder="Email (optional)"
-        className="h-10 w-56 rounded-full px-4"
-        aria-label="Email"
-      />
-      <Button
-        type="submit"
-        className="h-10 rounded-full px-4 active:scale-[0.96]"
-        disabled={!name.trim()}
-      >
+      <DialogHeader>
+        <DialogTitle className="font-heading text-2xl font-normal">
+          Add a person
+        </DialogTitle>
+        <DialogDescription>
+          You can send their invite from their row once they’re added.
+        </DialogDescription>
+      </DialogHeader>
+      <FieldGroup>
+        <Field>
+          <FieldLabel htmlFor="add-name">Name</FieldLabel>
+          <Input
+            id="add-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            autoFocus
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="add-email">Email (optional)</FieldLabel>
+          <Input
+            id="add-email"
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="name@company.com"
+          />
+        </Field>
+      </FieldGroup>
+      <DialogButtons onClose={onClose} busy={busy} disabled={!name.trim()}>
         Add person
-      </Button>
+      </DialogButtons>
     </form>
   )
 }
@@ -528,7 +598,10 @@ function Meter({
         aria-hidden
       >
         <span
-          className="block h-full rounded-full bg-brand"
+          className={cn(
+            "block h-full rounded-full",
+            done >= total ? "bg-ok" : "bg-brand"
+          )}
           style={{ width: `${(done / Math.max(total, 1)) * 100}%` }}
         />
       </span>
@@ -537,9 +610,59 @@ function Meter({
   )
 }
 
+/** "just now", "5 minutes ago", "yesterday", "3 days ago", then the date. */
+export const ago = (iso: string | null) => {
+  if (!iso) return "Never"
+  const s = (Date.now() - new Date(iso).getTime()) / 1000
+  const rtf = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" })
+  if (s < 60) return "just now"
+  if (s < 3600) return rtf.format(-Math.floor(s / 60), "minute")
+  if (s < 86400) return rtf.format(-Math.floor(s / 3600), "hour")
+  if (s < 7 * 86400) return rtf.format(-Math.floor(s / 86400), "day")
+  return shortDate(iso)
+}
+
+const initials = (name: string) =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join("")
+
+type Worked = Person["categories"][number]
+type WorkGroup = { id: string; name: string; self?: Worked; subs: Worked[] }
+
+/** A person's categories with each subcategory under its category, in sheet order. */
+const byCategory = (cats: Worked[]) => {
+  const groups = new Map<string, WorkGroup>()
+  for (const c of cats) {
+    const id = c.parent_id ?? c.id
+    const g = groups.get(id) ?? { id, name: c.parent ?? c.name, subs: [] }
+    if (c.parent_id) g.subs.push(c)
+    else g.self = c
+    groups.set(id, g)
+  }
+  return [...groups.values()]
+}
+
+const groupDone = (g: WorkGroup) =>
+  (g.self?.done ?? true) && g.subs.every((x) => x.done)
+
+const STATUS_DOT = (done: boolean) =>
+  cn("size-1.5 shrink-0 rounded-full", done ? "bg-ok" : "bg-brand")
+
+/** What a person did last, in words: "Finished Blocks", "Paused General interview · About you". */
+const latestText = (l: Person["latest"]) =>
+  l &&
+  `${l.status === "complete" ? "Finished" : l.status === "paused" ? "Paused" : "Working on"} ${prettyPath(l.title)}`
+
 function PersonRow({
   r,
   partA,
+  subCounts,
+  open,
+  onToggle,
   onInvite,
   onReset,
   onEdit,
@@ -547,6 +670,9 @@ function PersonRow({
 }: {
   r: Person
   partA: number
+  subCounts: Record<string, number>
+  open: boolean
+  onToggle: () => void
   onInvite: () => void
   onReset: () => void
   onEdit: () => void
@@ -554,6 +680,8 @@ function PersonRow({
 }) {
   const navigate = useNavigate()
   const signedUp = !!r.password_set_at
+  const groups = byCategory(r.categories)
+  const finished = groups.filter(groupDone).length
   const copyLink = async () => {
     await navigator.clipboard.writeText(
       `${location.origin}/i/${r.invite_token}`
@@ -561,142 +689,291 @@ function PersonRow({
     toast.success("Set-password link copied", { description: r.name })
   }
   return (
-    <TableRow className="group">
-      <TableCell className="py-3.5 pl-5">
-        <Link
-          to={`/admin/rep/${r.id}`}
-          className="font-medium underline-offset-4 hover:underline"
-        >
-          {r.name}
-        </Link>
-        <div className="text-xs text-muted-foreground">
-          {[r.role, r.email].filter(Boolean).join(" · ") || "No email yet"}
-        </div>
-      </TableCell>
-      <TableCell>
-        {signedUp ? (
-          <Badge variant="secondary" className="gap-1 text-ok">
-            <CheckIcon data-icon="inline-start" />
-            Signed up
-          </Badge>
-        ) : r.invited_at ? (
-          <Badge variant="secondary">Invited</Badge>
-        ) : (
-          <Badge variant="outline" className="text-muted-foreground">
-            Not invited
-          </Badge>
+    <>
+      <TableRow
+        className={cn(
+          "group cursor-pointer",
+          open && "bg-muted/30 hover:bg-muted/30"
         )}
-        <div
-          className="mt-1 text-xs text-muted-foreground"
-          title={fmtDate(r.password_set_at ?? r.invited_at)}
-        >
-          {signedUp
-            ? `since ${shortDate(r.password_set_at)}`
-            : r.invited_at
-              ? `${r.invite_method === "email" ? "emailed" : "draft opened"} ${shortDate(r.invited_at)}`
-              : " "}
-        </div>
-      </TableCell>
-      <TableCell>
+        onClick={onToggle}
+      >
+        <TableCell className="py-3.5 pl-3">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-label={`${open ? "Hide" : "Show"} what ${r.name} has done`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggle()
+              }}
+              className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <ChevronRightIcon
+                className={cn(
+                  "size-4 transition-transform duration-200",
+                  open && "rotate-90"
+                )}
+              />
+            </button>
+            <Avatar className="size-9">
+              <AvatarFallback className="bg-muted text-xs font-medium">
+                {initials(r.name)}
+              </AvatarFallback>
+            </Avatar>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Link
+                  to={`/admin/rep/${r.id}`}
+                  onClick={(e) => e.stopPropagation()}
+                  className="truncate font-medium underline-offset-4 hover:underline"
+                >
+                  {r.name}
+                </Link>
+              </div>
+              <div
+                className="max-w-44 truncate text-xs text-muted-foreground"
+                title={r.email ?? undefined}
+              >
+                {r.role || r.email || "No email yet"}
+              </div>
+              {!signedUp && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onInvite()
+                  }}
+                  title={
+                    r.invited_at
+                      ? `Invited ${fmtDate(r.invited_at)}`
+                      : undefined
+                  }
+                  className="mt-1.5 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-[background-color,scale] hover:bg-muted active:scale-[0.96]"
+                >
+                  <SendIcon className="size-3" />
+                  {r.invited_at ? "Invited · resend" : "Send invite"}
+                </button>
+              )}
+            </div>
+          </div>
+        </TableCell>
+        <TableCell>
+          <Meter
+            done={r.sections_done}
+            total={partA}
+            label={`${r.sections_done} of ${partA}`}
+          />
+          {r.sections_started > r.sections_done && (
+            <div className="mt-1 text-xs text-muted-foreground">
+              {r.sections_started - r.sections_done} in progress
+            </div>
+          )}
+        </TableCell>
+        <TableCell className="min-w-64 whitespace-normal">
+          {groups.length === 0 ? (
+            <span className="text-muted-foreground">None yet</span>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {groups.slice(0, 2).map((g) => (
+                  <span
+                    key={g.id}
+                    className="inline-flex max-w-36 items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs"
+                  >
+                    <span className={STATUS_DOT(groupDone(g))} />
+                    <span className="truncate">{prettyName(g.name)}</span>
+                    {g.subs.length > 0 && (
+                      <span className="text-muted-foreground">
+                        +{g.subs.length}
+                      </span>
+                    )}
+                  </span>
+                ))}
+                {groups.length > 2 && (
+                  <span className="inline-flex items-center rounded-full px-1.5 py-1 text-xs text-muted-foreground">
+                    +{groups.length - 2} more
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-xs text-muted-foreground">
+                {finished} of {groups.length} finished
+              </div>
+            </>
+          )}
+        </TableCell>
+        <TableCell className="text-right">
+          {r.answers}
+          {r.voice != null && (
+            <div className="text-xs text-muted-foreground">
+              {r.voice}% spoken
+            </div>
+          )}
+        </TableCell>
+        <TableCell className="max-w-52 pl-6">
+          <div title={fmtDate(r.last_active_at)}>{ago(r.last_active_at)}</div>
+          {r.latest && (
+            <div
+              className="truncate text-xs text-muted-foreground"
+              title={latestText(r.latest) ?? undefined}
+            >
+              {latestText(r.latest)}
+            </div>
+          )}
+        </TableCell>
+        <TableCell className="w-12 pr-3" onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-end">
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-10 rounded-full text-muted-foreground"
+                    aria-label={`More for ${r.name}`}
+                  />
+                }
+              >
+                <MoreHorizontalIcon />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-52">
+                <DropdownMenuGroup>
+                  <DropdownMenuItem
+                    onClick={() => navigate(`/admin/rep/${r.id}`)}
+                  >
+                    <FileTextIcon />
+                    Open transcript
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={onEdit}>
+                    <PencilIcon />
+                    Edit details…
+                  </DropdownMenuItem>
+                  {signedUp ? (
+                    <DropdownMenuItem onClick={onReset}>
+                      <KeyRoundIcon />
+                      Reset password…
+                    </DropdownMenuItem>
+                  ) : (
+                    <DropdownMenuItem onClick={copyLink}>
+                      <CopyIcon />
+                      Copy set-password link
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" onClick={onRemove}>
+                  <Trash2Icon />
+                  Remove person…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </TableCell>
+      </TableRow>
+      {open && (
+        <TableRow className="hover:bg-transparent">
+          <TableCell colSpan={6} className="bg-muted/30 px-5 pt-1 pb-5">
+            <PersonWork
+              r={r}
+              partA={partA}
+              groups={groups}
+              subCounts={subCounts}
+            />
+          </TableCell>
+        </TableRow>
+      )}
+    </>
+  )
+}
+
+/** Everything one person has done, one small card per compartment, each a way into that part of the transcript. */
+function PersonWork({
+  r,
+  partA,
+  groups,
+  subCounts,
+}: {
+  r: Person
+  partA: number
+  groups: WorkGroup[]
+  subCounts: Record<string, number>
+}) {
+  const to = (c: string) => `/admin/rep/${r.id}?c=${encodeURIComponent(c)}`
+  const box =
+    "flex flex-col gap-2 rounded-2xl bg-card p-3.5 whitespace-normal shadow-card transition-shadow hover:ring-1 hover:ring-foreground/10"
+  return (
+    <div className="grid animate-rise gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <Link to={to("general")} className={box}>
+        <span className="flex items-center justify-between gap-2">
+          <span className="font-medium">General interview</span>
+          <ChevronRightIcon className="size-4 text-muted-foreground" />
+        </span>
         <Meter
           done={r.sections_done}
           total={partA}
-          label={`${r.sections_done} of ${partA}`}
+          label={`${r.sections_done} of ${partA} sections`}
         />
-        {r.sections_started > r.sections_done && (
-          <div className="mt-1 text-xs text-muted-foreground">
-            {r.sections_started - r.sections_done} more in progress
-          </div>
-        )}
-      </TableCell>
-      <TableCell>
-        {r.cats_started === 0 ? (
-          <span className="text-muted-foreground">None yet</span>
-        ) : (
-          <>
-            {r.cats_done} done
-            {r.cats_started > r.cats_done && (
-              <div className="text-xs text-muted-foreground">
-                {r.cats_started - r.cats_done} in progress
-              </div>
+      </Link>
+      {groups.map((g) => {
+        const answers =
+          (g.self?.answers ?? 0) + g.subs.reduce((n, x) => n + x.answers, 0)
+        const last = [g.self, ...g.subs]
+          .map((x) => x?.last_at ?? "")
+          .sort()
+          .at(-1)
+        return (
+          <Link key={g.id} to={to(g.id)} className={box}>
+            <span className="flex items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-2">
+                <span className={STATUS_DOT(groupDone(g))} />
+                <span className="truncate font-medium">
+                  {prettyName(g.name)}
+                </span>
+              </span>
+              <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+            </span>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {[
+                g.self
+                  ? g.self.done
+                    ? "Finished"
+                    : "In progress"
+                  : "Subcategories only",
+                plural(answers, "answer"),
+                last && shortDate(last),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+            {(subCounts[g.id] ?? 0) > 0 && (
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {g.subs.length} of {subCounts[g.id]}{" "}
+                {subCounts[g.id] === 1 ? "subcategory" : "subcategories"}{" "}
+                answered
+              </span>
             )}
-          </>
-        )}
-      </TableCell>
-      <TableCell className="text-right">
-        {r.answered}
-        {r.avg_words != null && (
-          <div className="text-xs text-muted-foreground">
-            avg {r.avg_words} words
-          </div>
-        )}
-      </TableCell>
-      <TableCell
-        className="text-muted-foreground"
-        title={fmtDate(r.last_active_at)}
-      >
-        {shortDate(r.last_active_at)}
-      </TableCell>
-      <TableCell className="pr-3">
-        <div className="flex items-center justify-end gap-1">
-          {!signedUp && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="rounded-full active:scale-[0.96]"
-              onClick={onInvite}
-            >
-              <SendIcon data-icon="inline-start" />
-              {r.invited_at ? "Resend" : "Send invite"}
-            </Button>
-          )}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-10 rounded-full text-muted-foreground"
-                  aria-label={`More for ${r.name}`}
-                />
-              }
-            >
-              <MoreHorizontalIcon />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-52">
-              <DropdownMenuGroup>
-                <DropdownMenuItem
-                  onClick={() => navigate(`/admin/rep/${r.id}`)}
-                >
-                  <FileTextIcon />
-                  Open transcript
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={onEdit}>
-                  <PencilIcon />
-                  Edit details…
-                </DropdownMenuItem>
-                {signedUp ? (
-                  <DropdownMenuItem onClick={onReset}>
-                    <KeyRoundIcon />
-                    Reset password…
-                  </DropdownMenuItem>
-                ) : (
-                  <DropdownMenuItem onClick={copyLink}>
-                    <CopyIcon />
-                    Copy set-password link
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onClick={onRemove}>
-                <Trash2Icon />
-                Remove person…
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </TableCell>
-    </TableRow>
+            {g.subs.length > 0 && (
+              <ul className="flex flex-col gap-1 border-t border-border/70 pt-2">
+                {g.subs.map((x) => (
+                  <li
+                    key={x.id}
+                    className="flex items-center gap-2 text-sm text-muted-foreground"
+                  >
+                    <span className={STATUS_DOT(x.done)} />
+                    <span className="min-w-0 flex-1 truncate text-foreground">
+                      {prettyName(x.name)}
+                    </span>
+                    <span className="shrink-0 text-xs tabular-nums">
+                      {x.answers}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Link>
+        )
+      })}
+    </div>
   )
 }
 
@@ -744,7 +1021,9 @@ function CategoryCoverage({
                       c.done ? "bg-ok" : c.started ? "bg-brand" : "bg-border"
                     )}
                   />
-                  <span className="min-w-0 flex-1 truncate">{c.name}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {prettyPath(c.name)}
+                  </span>
                   <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                     {c.started === 0
                       ? "–"
@@ -1412,11 +1691,121 @@ function UseInSummary({ id, initial }: { id: string; initial: boolean }) {
   )
 }
 
+type Sitting = RepDetail["sessions"][number]
+type Compartment = {
+  id: string
+  name: string
+  /** Whole-category sittings under "", then one entry per subcategory. */
+  parts: { sub: string | null; sittings: Sitting[] }[]
+  answers: number
+  done: number
+  last: string
+}
+
+const natural = (a: string, b: string) =>
+  a.localeCompare(b, undefined, { numeric: true })
+
+/** A person's sittings filed by compartment: the general interview, then each category in sheet order. */
+const compartments = (rep: RepDetail): Compartment[] => {
+  const at = new Map<string, Sitting[]>()
+  for (const s of rep.sessions) at.set(s.group, [...(at.get(s.group) ?? []), s])
+  const order = new Map(rep.group_order.map((g, i) => [g, i]))
+  return [...at.entries()]
+    .sort(([a], [b]) => (order.get(a) ?? 1e6) - (order.get(b) ?? 1e6))
+    .map(([id, list]) => {
+      const sheet = (rep.subcategories[id] ?? []).map((x) => x.name)
+      const place = (name: string) =>
+        sheet.includes(name) ? sheet.indexOf(name) : 1e6
+      const subs = new Map<string | null, Sitting[]>()
+      const oldest = [...list].sort((x, y) =>
+        id === "general"
+          ? natural(x.section ?? "", y.section ?? "") ||
+            x.started_at.localeCompare(y.started_at)
+          : x.started_at.localeCompare(y.started_at)
+      )
+      for (const s of oldest)
+        subs.set(s.sub_name, [...(subs.get(s.sub_name) ?? []), s])
+      return {
+        id,
+        name: list[0]!.group_name,
+        parts: [...subs.entries()]
+          .sort(([x], [y]) =>
+            x === null ? -1 : y === null ? 1 : place(x) - place(y)
+          )
+          .map(([sub, sittings]) => ({ sub, sittings })),
+        answers: list.reduce((n, s) => n + answersIn(s.turns), 0),
+        done: list.filter((s) => s.status === "complete").length,
+        last: list
+          .map((s) => s.started_at)
+          .sort()
+          .at(-1)!,
+      }
+    })
+}
+
+const subCount = (b: Compartment) => {
+  const n = b.parts.filter((x) => x.sub).length
+  return n > 0 && `${n} ${n === 1 ? "subcategory" : "subcategories"}`
+}
+
+const sittingDot = (s: Sitting) =>
+  cn(
+    "size-2 shrink-0 rounded-full",
+    s.status === "complete"
+      ? "bg-ok"
+      : answersIn(s.turns)
+        ? "bg-brand"
+        : "bg-border"
+  )
+
 export function AdminRep() {
   const { repId = "" } = useParams()
+  const [params, setParams] = useSearchParams()
   const [rep] = useLoad<RepDetail>(`/admin/reps/${repId}`)
+  // ?c= is "general", a category, or a subcategory (opens its category, scrolled to it).
+  const want = params.get("c")
+  useEffect(() => {
+    if (!rep) return
+    const el = want && document.getElementById(`cat-${want}`)
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" })
+    else window.scrollTo({ top: 0, behavior: "smooth" })
+  }, [rep, want])
   if (!rep) return <Spinner className="mt-10 text-muted-foreground" />
   const answers = rep.sessions.reduce((n, s) => n + answersIn(s.turns), 0)
+  const boxes = compartments(rep)
+  // Opens on the compartment asked for, else the one worked in last.
+  const newest = [...boxes].sort((a, b) => b.last.localeCompare(a.last))[0]
+  const current =
+    boxes.find((b) => b.id === want) ??
+    boxes.find((b) =>
+      b.parts.some((x) => x.sittings.some((s) => s.category_id === want))
+    ) ??
+    newest ??
+    null
+  const pick = (id: string) =>
+    setParams(
+      (p) => {
+        p.set("c", id)
+        return p
+      },
+      { replace: true }
+    )
+  const label = (b: Compartment) => prettyName(b.name)
+  const cats = boxes.filter((b) => b.id !== "general").length
+  /** A category's subcategories: every one when it is open, else only those answered. answers null = not started. */
+  const subList = (b: Compartment, all: boolean) => {
+    const done = new Map(
+      b.parts
+        .filter((x) => x.sub)
+        .map((x) => [
+          x.sittings[0]!.category_id!,
+          x.sittings.reduce((n, s) => n + answersIn(s.turns), 0),
+        ])
+    )
+    return (rep.subcategories[b.id] ?? [])
+      .map((x) => ({ ...x, answers: done.get(x.id) ?? null }))
+      .filter((x) => all || x.answers != null)
+  }
 
   return (
     <main>
@@ -1435,127 +1824,290 @@ export function AdminRep() {
           <p className="mt-2 text-[15px] text-muted-foreground tabular-nums">
             {[rep.role, rep.email].filter(Boolean).join(" · ")}
             {(rep.role || rep.email) && " · "}
-            {rep.sessions.length}{" "}
-            {rep.sessions.length === 1 ? "sitting" : "sittings"}, {answers}{" "}
-            answers
-            {rep.last_active_at &&
-              `, last active ${fmtDate(rep.last_active_at)}`}
+            {plural(rep.sessions.length, "sitting")}, {answers} answers
+            {rep.last_active_at && `, last active ${ago(rep.last_active_at)}`}
           </p>
         </div>
         <ExportButtons params={{ rep_id: repId }} />
       </div>
 
-      {rep.sessions.length === 0 ? (
+      {!current ? (
         <p className="mt-10 text-muted-foreground">No sittings yet.</p>
       ) : (
-        <div className="mt-8 grid gap-8 lg:grid-cols-[230px_minmax(0,1fr)]">
-          {/* Jump list: a long transcript is easier to move around in. */}
-          <nav aria-label="Sittings" className="hidden lg:block">
-            <ul className="sticky top-20 flex flex-col gap-0.5">
-              {rep.sessions.map((s) => (
-                <li key={s.id}>
-                  <a
-                    href={`#s-${s.id}`}
-                    className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
-                  >
-                    <span
+        <div className="mt-8 grid gap-8 lg:grid-cols-[260px_minmax(0,1fr)]">
+          {/* One compartment at a time: the general interview, or one category with its subcategories. */}
+          <nav aria-label="Categories" className="hidden lg:block">
+            <div className="sticky top-20 flex max-h-[calc(100dvh-6rem)] flex-col gap-1 overflow-y-auto pb-4">
+              <p className="px-2.5 pb-1 text-xs font-medium text-muted-foreground">
+                {cats === 1 ? "1 category" : `${cats} categories`}
+                {boxes.some((b) => b.id === "general") &&
+                  " and the general interview"}
+              </p>
+              {boxes.map((b) => {
+                const on = b.id === current.id
+                const subs = subList(b, on)
+                return (
+                  <div key={b.id}>
+                    <button
+                      type="button"
+                      aria-current={on ? "true" : undefined}
+                      onClick={() => pick(b.id)}
                       className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        s.status === "complete"
-                          ? "bg-ok"
-                          : answersIn(s.turns)
-                            ? "bg-brand"
-                            : "bg-border"
+                        "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors",
+                        on
+                          ? "bg-card font-medium text-foreground shadow-card"
+                          : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                       )}
-                    />
-                    <span className="min-w-0 flex-1 truncate">{s.title}</span>
-                    <span className="shrink-0 text-xs tabular-nums">
-                      {answersIn(s.turns)}
-                    </span>
-                  </a>
-                </li>
-              ))}
-            </ul>
+                    >
+                      <span
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          b.done
+                            ? "bg-ok"
+                            : b.answers
+                              ? "bg-brand"
+                              : "bg-border"
+                        )}
+                      />
+                      <span className="min-w-0 flex-1 truncate">
+                        {label(b)}
+                      </span>
+                      <span className="shrink-0 text-xs font-normal text-muted-foreground tabular-nums">
+                        {b.answers}
+                      </span>
+                    </button>
+                    {subs.length > 0 && (
+                      <ul className="mt-0.5 mb-1 ml-[15px] flex flex-col border-l border-border pl-2">
+                        {subs.map((x) => (
+                          <li key={x.id}>
+                            {x.answers == null ? (
+                              <span
+                                className="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground/60"
+                                title="Not started"
+                              >
+                                <span className="min-w-0 flex-1 truncate">
+                                  {prettyName(x.name)}
+                                </span>
+                                <span className="shrink-0">–</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => pick(x.id)}
+                                aria-current={
+                                  want === x.id ? "true" : undefined
+                                }
+                                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground aria-[current]:font-medium aria-[current]:text-foreground"
+                              >
+                                <span className="min-w-0 flex-1 truncate text-foreground">
+                                  {prettyName(x.name)}
+                                </span>
+                                <span className="shrink-0 tabular-nums">
+                                  {x.answers}
+                                </span>
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
           </nav>
 
           <div className="flex min-w-0 flex-col gap-6">
-            {rep.sessions.map((s, i) => (
-              <Card
-                key={s.id}
-                id={`s-${s.id}`}
-                className={cn(
-                  CARD,
-                  "animate-rise scroll-mt-20 gap-0 px-6 py-6 sm:px-8"
-                )}
-                style={rise(Math.min(i, 5))}
+            <Select
+              value={current.id}
+              onValueChange={pick}
+              aria-label="Show"
+              className="w-full lg:hidden"
+              options={boxes.map((b) => ({
+                value: b.id,
+                label: `${label(b)} · ${plural(b.answers, "answer")}`,
+              }))}
+            />
+            <header key={current.id} className="animate-rise">
+              <h2 className="font-heading text-3xl tracking-[-0.01em]">
+                {label(current)}
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground tabular-nums">
+                {[
+                  plural(
+                    current.parts.reduce((n, x) => n + x.sittings.length, 0),
+                    "sitting"
+                  ),
+                  plural(current.answers, "answer"),
+                  subCount(current),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            </header>
+            <SubcategoryPanel
+              key={`subs-${current.id}`}
+              subs={subList(current, true)}
+              onPick={pick}
+            />
+            {current.parts.map((part) => (
+              <section
+                key={`${current.id}-${part.sub}`}
+                id={
+                  part.sub ? `cat-${part.sittings[0]!.category_id}` : undefined
+                }
+                className="flex scroll-mt-20 flex-col gap-4"
               >
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h2 className="font-heading text-2xl leading-tight">
-                    {s.title}
-                    {s.revisit && (
-                      <span className="ml-2 font-sans text-sm text-muted-foreground">
-                        skipped questions, revisited
-                      </span>
-                    )}
-                  </h2>
-                  <span className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                    <Badge
-                      variant="secondary"
-                      className={
-                        s.status === "complete" ? "text-ok" : undefined
-                      }
-                    >
-                      {s.status === "complete"
-                        ? "Confirmed"
-                        : s.status === "paused"
-                          ? "Paused"
-                          : "In progress"}
-                    </Badge>
-                    {fmtDate(s.started_at)}
-                  </span>
-                </div>
-                <div className="mt-6 flex flex-col gap-7">
-                  {s.turns.length === 0 && (
-                    <p className="text-sm text-muted-foreground">
-                      Opened, nothing answered.
-                    </p>
-                  )}
-                  {s.turns.map((t) => (
-                    <TurnView key={t.id} t={t} />
-                  ))}
-                </div>
-                {s.confirmations.map((c) => (
-                  <div
-                    key={c.id}
-                    className="mt-7 rounded-2xl bg-muted p-4 text-sm"
-                  >
-                    <div className="flex items-center gap-1.5 font-medium">
-                      <CheckIcon className="size-4 text-ok" />
-                      Read-back confirmed
-                    </div>
-                    {c.rep_edit ? (
+                {(current.parts.length > 1 ||
+                  (rep.subcategories[current.id]?.length ?? 0) > 0) && (
+                  <h3 className="flex items-center gap-2 pt-2 text-sm font-medium text-muted-foreground">
+                    {part.sub ? (
                       <>
-                        <p className="mt-1.5 whitespace-pre-wrap">
-                          <span className="text-muted-foreground">
-                            Their correction:{" "}
-                          </span>
-                          {c.rep_edit}
-                        </p>
-                        {s.category_id && (
-                          <UseInSummary id={c.id} initial={c.in_summary} />
-                        )}
+                        <CornerDownRightIcon className="size-4" />
+                        <span className="text-foreground">
+                          {prettyName(part.sub)}
+                        </span>
+                        <span>subcategory</span>
                       </>
                     ) : (
-                      <p className="mt-1 text-muted-foreground">No changes.</p>
+                      <span className="text-foreground">Whole category</span>
                     )}
-                  </div>
+                  </h3>
+                )}
+                {part.sittings.map((s, i) => (
+                  <SittingCard key={s.id} s={s} i={i} />
                 ))}
-              </Card>
+              </section>
             ))}
           </div>
         </div>
       )}
     </main>
+  )
+}
+
+/** All of a category's subcategories: the answered ones jump to their sittings, the rest show as not started. */
+function SubcategoryPanel({
+  subs,
+  onPick,
+}: {
+  subs: { id: string; name: string; answers: number | null }[]
+  onPick: (id: string) => void
+}) {
+  if (subs.length === 0) return null
+  const answered = subs.filter((x) => x.answers != null).length
+  return (
+    <Card className={cn(CARD, "animate-rise gap-3 p-5")} style={rise(1)}>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-medium">Subcategories</h3>
+        <span className="text-sm text-muted-foreground tabular-nums">
+          {answered} of {subs.length} answered
+        </span>
+      </div>
+      <ul className="grid gap-1 sm:grid-cols-2">
+        {subs.map((x) => (
+          <li key={x.id}>
+            {x.answers == null ? (
+              <div className="flex min-h-10 items-center gap-2.5 rounded-xl px-2.5 text-sm text-muted-foreground">
+                <span className="size-2 shrink-0 rounded-full bg-border" />
+                <span className="min-w-0 flex-1 truncate">
+                  {prettyName(x.name)}
+                </span>
+                <span className="shrink-0 text-xs">Not started</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onPick(x.id)}
+                className="group/sub flex min-h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-sm transition-colors hover:bg-muted/70"
+              >
+                <span className="size-2 shrink-0 rounded-full bg-ok" />
+                <span className="min-w-0 flex-1 truncate font-medium">
+                  {prettyName(x.name)}
+                </span>
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {plural(x.answers, "answer")}
+                </span>
+                <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/sub:translate-y-0.5" />
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Card>
+  )
+}
+
+function SittingCard({ s, i }: { s: Sitting; i: number }) {
+  const sub = s.sub_name ?? null
+  return (
+    <Card
+      id={`s-${s.id}`}
+      className={cn(CARD, "animate-rise scroll-mt-20 gap-0 px-6 py-6 sm:px-8")}
+      style={rise(Math.min(i, 5))}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="flex items-center gap-2.5 font-heading text-2xl leading-tight">
+          <span className={sittingDot(s)} />
+          {s.group === "general"
+            ? prettyPath(s.title)
+            : sub
+              ? prettyName(sub)
+              : prettyName(s.group_name)}
+          {s.revisit && (
+            <span className="font-sans text-sm text-muted-foreground">
+              skipped questions, revisited
+            </span>
+          )}
+        </h3>
+        <span className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+          <Badge
+            variant="secondary"
+            className={s.status === "complete" ? "text-ok" : undefined}
+          >
+            {s.status === "complete"
+              ? "Confirmed"
+              : s.status === "paused"
+                ? "Paused"
+                : "In progress"}
+          </Badge>
+          {fmtDate(s.started_at)}
+        </span>
+      </div>
+      <div className="mt-6 flex flex-col gap-7">
+        {s.turns.length === 0 && (
+          <p className="text-sm text-muted-foreground">
+            Opened, nothing answered.
+          </p>
+        )}
+        {s.turns.map((t) => (
+          <TurnView key={t.id} t={t} />
+        ))}
+      </div>
+      {s.confirmations.map((c) => (
+        <div key={c.id} className="mt-7 rounded-2xl bg-muted p-4 text-sm">
+          <div className="flex items-center gap-1.5 font-medium">
+            <CheckIcon className="size-4 text-ok" />
+            Read-back confirmed
+          </div>
+          {c.rep_edit ? (
+            <>
+              <p className="mt-1.5 whitespace-pre-wrap">
+                <span className="text-muted-foreground">
+                  Their correction:{" "}
+                </span>
+                {c.rep_edit}
+              </p>
+              {s.category_id && (
+                <UseInSummary id={c.id} initial={c.in_summary} />
+              )}
+            </>
+          ) : (
+            <p className="mt-1 text-muted-foreground">No changes.</p>
+          )}
+        </div>
+      ))}
+    </Card>
   )
 }
 

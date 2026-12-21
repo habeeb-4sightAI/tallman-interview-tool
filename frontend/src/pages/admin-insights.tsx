@@ -1,10 +1,31 @@
-import { ArrowLeftIcon, ChevronRightIcon } from "lucide-react"
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CornerDownRightIcon,
+} from "lucide-react"
+import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
 import { AnimatedCounter } from "@/components/ui/animated-counter"
 import { Card } from "@/components/ui/card"
 import { Select } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
-import { fmtDate, type Overview, type StatSummary, type Stats } from "@/lib/api"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import {
+  fmtDate,
+  prettyName,
+  prettyPath,
+  type Overview,
+  type StatSummary,
+  type Stats,
+} from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { CARD, rise, shortDate, useLoad } from "./admin"
 
@@ -82,70 +103,59 @@ function Legend() {
   )
 }
 
-/** Overall: where people are (a row of steps), then a few numbers about answers. */
+/** Overall: where people are and how they answer, as one strip of numbers. */
 export function OverallStats({ o }: { o: Overview }) {
   const f = o.insights.funnel
   const i = o.insights
-  const steps: [string, number][] = [
-    ["Added", f.added],
-    ["Invited", f.invited],
-    ["Signed up", f.signed_up],
-    ["Started", f.started],
-    ["Finished general", f.general_done],
+  const cells: {
+    label: string
+    value: number | null
+    suffix?: string
+    note: string
+  }[] = [
+    {
+      label: "Signed up",
+      value: f.signed_up,
+      note: `of ${f.added} added · ${f.invited} invited`,
+    },
+    {
+      label: "Started",
+      value: f.started,
+      note: `${f.in_category} in a category`,
+    },
+    {
+      label: "Finished general",
+      value: f.general_done,
+      note: `${pct(f.general_done, f.started)}% of those started`,
+    },
+    {
+      label: "Answers",
+      value: o.totals.answers,
+      note: `${i.answers_7d} this week · ${i.skipped + i.dont_know} skipped`,
+    },
+    {
+      label: "Detailed",
+      value: o.totals.over25,
+      suffix: "%",
+      note: "25 words or more",
+    },
+    {
+      label: "Spoken",
+      value: o.totals.voice,
+      suffix: "%",
+      note: `${i.active_7d} active this week`,
+    },
   ]
   return (
-    <section className="flex animate-rise flex-col gap-4" style={rise(1)}>
-      <Heading
-        title="Overall"
-        sub="Everyone, across the general interview and all categories."
-      />
-      <Card className={cn(CARD, "gap-0 py-0")}>
-        <ol className="grid grid-cols-2 gap-px overflow-hidden rounded-t-3xl bg-border sm:grid-cols-5">
-          {steps.map(([label, n], idx) => (
-            <li
-              key={label}
-              className="relative bg-card px-5 py-4 last:col-span-2 sm:last:col-span-1"
-            >
-              <p className="text-xs text-muted-foreground">{label}</p>
-              <p className="mt-1 text-2xl font-medium tracking-tight tabular-nums">
-                <AnimatedCounter value={n} />
-              </p>
-              <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                {idx === 0 ? "people" : `${pct(n, f.added)}%`}
-              </p>
-              {idx > 0 && (
-                <ChevronRightIcon
-                  aria-hidden
-                  className="absolute top-1/2 -left-2 hidden size-4 -translate-y-1/2 rounded-full bg-card text-muted-foreground sm:block"
-                />
-              )}
+    <section className="animate-rise" style={rise(2)}>
+      <Card className={cn(CARD, "overflow-hidden py-0")}>
+        <ul className="grid grid-cols-2 gap-px bg-border/70 sm:grid-cols-3 lg:grid-cols-6">
+          {cells.map((c) => (
+            <li key={c.label} className="bg-card px-5 py-4">
+              <Num {...c} />
             </li>
           ))}
-        </ol>
-        <div className="grid grid-cols-2 gap-6 border-t border-border px-5 py-4 sm:grid-cols-4">
-          <Num
-            label="Answers"
-            value={o.totals.answers}
-            note={`${i.answers_7d} this week · ${i.skipped + i.dont_know} skipped`}
-          />
-          <Num
-            label="Active this week"
-            value={i.active_7d}
-            note={`${f.in_category} working in a category`}
-          />
-          <Num
-            label="Detailed answers"
-            value={o.totals.over25}
-            suffix="%"
-            note="25 words or more"
-          />
-          <Num
-            label="Spoken"
-            value={o.totals.voice}
-            suffix="%"
-            note="of all answers"
-          />
-        </div>
+        </ul>
       </Card>
     </section>
   )
@@ -168,7 +178,7 @@ export function Breakdown({ o }: { o: Overview }) {
   const current = s && s.scope === scope ? s : null
 
   return (
-    <section className="flex animate-rise flex-col gap-4" style={rise(2)}>
+    <section className="flex animate-rise flex-col gap-4" style={rise(3)}>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           {scope ? (
@@ -185,12 +195,12 @@ export function Breakdown({ o }: { o: Overview }) {
               !scope
                 ? "By category"
                 : current && "label" in current
-                  ? current.label
+                  ? prettyPath(current.label)
                   : "…"
             }
             sub={
               !scope
-                ? "Pick a category to see its questions and who is answering."
+                ? "Open a category to see its questions and who is answering."
                 : scope === "general"
                   ? "Every person’s first interview, section by section."
                   : undefined
@@ -207,14 +217,18 @@ export function Breakdown({ o }: { o: Overview }) {
             { value: "general", label: "General interview" },
             ...[...o.categories]
               .sort((a, b) => a.name.localeCompare(b.name))
-              .map((c) => ({ value: c.id, label: c.name })),
+              .map((c) => ({ value: c.id, label: prettyPath(c.name) })),
           ]}
         />
       </div>
       {!current ? (
         <Spinner className="mt-4 text-muted-foreground" />
       ) : "categories" in current ? (
-        <CategoryGrid rows={current.categories} onPick={setScope} />
+        <CategoryTable
+          rows={current.categories}
+          cats={o.categories}
+          onPick={setScope}
+        />
       ) : (
         <ScopeDetail s={current} />
       )}
@@ -222,81 +236,178 @@ export function Breakdown({ o }: { o: Overview }) {
   )
 }
 
-function CategoryGrid({
+type Row = { id: string; name: string } & StatSummary
+type Group = { top?: Row; subs: Row[]; key: string; name: string }
+
+/** Every category with any answers as one table row, its subcategories nested under it. */
+function CategoryTable({
   rows,
+  cats,
   onPick,
 }: {
-  rows: ({ id: string; name: string } & StatSummary)[]
+  rows: Row[]
+  cats: Overview["categories"]
   onPick: (id: string) => void
 }) {
+  const [all, setAll] = useState(false)
   if (rows.length === 0)
     return <p className="text-sm text-muted-foreground">No categories yet.</p>
-  const active = rows
-    .filter((r) => r.started > 0)
-    .sort((a, b) => b.started - a.started || b.answers - a.answers)
-  const idle = rows.filter((r) => r.started === 0)
-  const most = Math.max(1, ...active.map((r) => r.started))
+  const parentOf = new Map(cats.map((c) => [c.id, c.parent_id]))
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  const groups = new Map<string, Group>()
+  for (const r of rows) {
+    const p = parentOf.get(r.id) ?? null
+    const key = p ?? r.id
+    const top = byId.get(key)
+    const g = groups.get(key) ?? {
+      key,
+      top,
+      subs: [],
+      name: top?.name ?? r.name.split(" › ")[0]!,
+    }
+    if (p && r.started > 0) g.subs.push(r)
+    groups.set(key, g)
+  }
+  const reach = (g: Group) =>
+    Math.max(g.top?.started ?? 0, ...g.subs.map((x) => x.started))
+  const size = (g: Group) =>
+    (g.top?.answers ?? 0) + g.subs.reduce((n, x) => n + x.answers, 0)
+  const live = [...groups.values()]
+    .filter((g) => reach(g) > 0)
+    .sort((a, b) => reach(b) - reach(a) || size(b) - size(a))
+  const idle = [...groups.values()].filter((g) => reach(g) === 0)
+  const most = Math.max(1, ...live.map(reach))
+  const shown = all ? live : live.slice(0, 6)
+
+  const line = (r: Row, sub: boolean) => (
+    <TableRow
+      key={r.id}
+      className="group/cat cursor-pointer"
+      onClick={() => onPick(r.id)}
+    >
+      <TableCell className={cn("py-3", sub ? "pl-10" : "pl-5")}>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onPick(r.id)
+          }}
+          className={cn(
+            "flex max-w-72 items-center gap-2 text-left",
+            sub ? "text-muted-foreground" : "font-medium"
+          )}
+        >
+          {sub && <CornerDownRightIcon className="size-3.5 shrink-0" />}
+          <span
+            className={cn("truncate", sub && "text-foreground")}
+            title={prettyPath(r.name)}
+          >
+            {prettyName(sub ? r.name.split(" › ").at(-1)! : r.name)}
+          </span>
+        </button>
+      </TableCell>
+      <TableCell className="w-56">
+        {r.started > 0 ? (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm">
+              {r.started} {r.started === 1 ? "person" : "people"}
+              <span className="text-muted-foreground">
+                {" "}
+                · {r.done} finished
+              </span>
+            </span>
+            <Bar done={r.done} going={r.in_progress} of={most} />
+          </div>
+        ) : (
+          <span className="text-muted-foreground">Subcategories only</span>
+        )}
+      </TableCell>
+      <TableCell className="text-right">{r.answers || "–"}</TableCell>
+      <TableCell className="text-right">{r.avg_words ?? "–"}</TableCell>
+      <TableCell className="text-right">
+        {r.voice == null ? "–" : `${r.voice}%`}
+      </TableCell>
+      <TableCell
+        className="pl-6 text-muted-foreground"
+        title={r.last_at ? fmtDate(r.last_at) : undefined}
+      >
+        {r.last_at ? shortDate(r.last_at) : "–"}
+      </TableCell>
+      <TableCell className="w-10 pr-4">
+        <ChevronRightIcon className="size-4 text-muted-foreground transition-transform group-hover/cat:translate-x-0.5" />
+      </TableCell>
+    </TableRow>
+  )
+
   return (
     <div className="flex flex-col gap-4">
-      {active.length === 0 ? (
+      {live.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           Nobody has started a category yet.
         </p>
       ) : (
-        <>
-          <Legend />
-          <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {active.map((r) => (
-              <li key={r.id}>
-                <button
-                  type="button"
-                  onClick={() => onPick(r.id)}
-                  className={cn(
-                    CARD,
-                    "group/cat flex w-full flex-col gap-3 bg-card p-4 text-left transition-shadow hover:ring-1 hover:ring-foreground/15"
-                  )}
-                >
-                  <span className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium">{r.name}</span>
-                    <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/cat:translate-x-0.5" />
-                  </span>
-                  <span className="text-sm tabular-nums">
-                    {r.started} {r.started === 1 ? "person" : "people"}
-                    <span className="text-muted-foreground">
-                      {" "}
-                      · {r.done} finished
-                    </span>
-                  </span>
-                  <Bar done={r.done} going={r.in_progress} of={most} />
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {join(
-                      answers(r.answers),
-                      words(r.avg_words),
-                      r.last_at && `last ${shortDate(r.last_at)}`
-                    )}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </>
+        <Card className={cn(CARD, "gap-0 overflow-hidden py-0")}>
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/40 hover:bg-muted/40">
+                <TableHead className="h-10 pl-5">Category</TableHead>
+                <TableHead>People</TableHead>
+                <TableHead className="text-right">Answers</TableHead>
+                <TableHead className="text-right">Words avg</TableHead>
+                <TableHead className="text-right">Spoken</TableHead>
+                <TableHead className="pl-6">Last answer</TableHead>
+                <TableHead>
+                  <span className="sr-only">Open</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody className="tabular-nums">
+              {shown.map((g) => [
+                g.top && line(g.top, false),
+                ...g.subs.map((x) => line(x, true)),
+              ])}
+            </TableBody>
+          </Table>
+          {live.length > shown.length || all ? (
+            <button
+              type="button"
+              onClick={() => setAll(!all)}
+              className="flex h-11 w-full items-center justify-center gap-1.5 border-t text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+            >
+              {all
+                ? "Show fewer"
+                : `Show all ${live.length} categories with answers`}
+              <ChevronDownIcon
+                className={cn(
+                  "size-4 transition-transform",
+                  all && "rotate-180"
+                )}
+              />
+            </button>
+          ) : null}
+        </Card>
       )}
       {idle.length > 0 && (
-        <p className="text-sm text-muted-foreground">
-          <span className="text-foreground">Not started yet:</span>{" "}
-          {idle.map((r, k) => (
-            <span key={r.id}>
-              {k > 0 && ", "}
-              <button
-                type="button"
-                className="hover:text-foreground hover:underline"
-                onClick={() => onPick(r.id)}
-              >
-                {r.name}
-              </button>
-            </span>
-          ))}
-        </p>
+        <details className="group text-sm text-muted-foreground">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <ChevronRightIcon className="size-4 transition-transform group-open:rotate-90" />
+            {idle.length} categories not started yet
+          </summary>
+          <p className="mt-2 pl-5.5 leading-relaxed">
+            {idle.map((g, k) => (
+              <span key={g.key}>
+                {k > 0 && ", "}
+                <button
+                  type="button"
+                  className="hover:text-foreground hover:underline"
+                  onClick={() => onPick(g.key)}
+                >
+                  {prettyName(g.name)}
+                </button>
+              </span>
+            ))}
+          </p>
+        </details>
       )}
     </div>
   )
@@ -411,7 +522,7 @@ function ScopeDetail({ s }: { s: Extract<Stats, { summary: StatSummary }> }) {
                   />
                   <div className="min-w-0 flex-1">
                     <Link
-                      to={`/admin/rep/${p.id}`}
+                      to={`/admin/rep/${p.id}?c=${encodeURIComponent(s.scope)}`}
                       className="text-sm font-medium hover:underline"
                     >
                       {p.name}
