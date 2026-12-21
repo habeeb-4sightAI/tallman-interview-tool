@@ -20,6 +20,8 @@ import {
   MicIcon,
   MoreHorizontalIcon,
   NotebookTextIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
   PencilIcon,
   PlusIcon,
   ScrollTextIcon,
@@ -45,13 +47,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+import { Card } from "@/components/ui/card"
 import {
   Dialog,
   DialogContent,
@@ -92,7 +88,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
 import VoiceNote from "@/components/ui/voice-note"
 import {
@@ -159,49 +154,83 @@ const NAV: {
   },
 ]
 
-function AdminNav({ onPick }: { onPick?: () => void }) {
+function AdminNav({
+  collapsed = false,
+  onPick,
+  onSignOut,
+}: {
+  /** Icons only; each link names itself on hover. */
+  collapsed?: boolean
+  onPick?: () => void
+  onSignOut: () => void
+}) {
   const { pathname } = useLocation()
+  const item = (on: boolean) =>
+    cn(
+      "group/nav flex h-10 items-center gap-3 rounded-xl text-sm whitespace-nowrap transition-[background-color,color,box-shadow,scale] duration-150 active:scale-[0.96]",
+      collapsed ? "justify-center px-0" : "px-3",
+      on
+        ? "bg-card font-medium text-foreground shadow-card"
+        : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+    )
+  const label = (text: string) => (
+    <span className={cn(collapsed && "sr-only")}>{text}</span>
+  )
   return (
-    <nav aria-label="Admin" className="flex flex-col gap-6">
-      {NAV.map((group, i) => (
-        <div key={i} className="flex flex-col gap-0.5">
-          {group.title && (
-            <p className="px-3 pb-1.5 text-xs font-medium text-muted-foreground">
-              {group.title}
-            </p>
-          )}
-          {group.links.map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              onClick={onPick}
-              className={({ isActive }) =>
-                cn(
-                  "group/nav flex h-10 items-center gap-3 rounded-xl px-3 text-sm transition-[background-color,color,box-shadow,scale] duration-150 active:scale-[0.96]",
-                  // A person's transcript is part of the overview.
-                  isActive ||
-                    (to === "/admin" && pathname.startsWith("/admin/rep/"))
-                    ? "bg-card font-medium text-foreground shadow-card"
-                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
-                )
-              }
-            >
-              <Icon
-                aria-hidden
-                className="size-4 shrink-0 group-aria-[current=page]/nav:text-brand"
-              />
-              {label}
-            </NavLink>
-          ))}
-        </div>
-      ))}
-    </nav>
+    <div className="flex h-full flex-col gap-6">
+      <nav aria-label="Admin" className="flex flex-col gap-5">
+        {NAV.map((group, i) => (
+          <div key={i} className="flex flex-col gap-0.5">
+            {group.title &&
+              (collapsed ? (
+                <span aria-hidden className="mx-3 mb-2 h-px bg-border" />
+              ) : (
+                <p className="px-3 pb-1.5 text-xs font-medium text-muted-foreground">
+                  {group.title}
+                </p>
+              ))}
+            {group.links.map(({ to, label: text, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                onClick={onPick}
+                title={collapsed ? text : undefined}
+                className={({ isActive }) =>
+                  item(
+                    // A person's transcript is part of the overview.
+                    isActive ||
+                      (to === "/admin" && pathname.startsWith("/admin/rep/"))
+                  )
+                }
+              >
+                <Icon
+                  aria-hidden
+                  className="size-4 shrink-0 group-aria-[current=page]/nav:text-brand"
+                />
+                {label(text)}
+              </NavLink>
+            ))}
+          </div>
+        ))}
+      </nav>
+      <div className="mt-auto border-t pt-3">
+        <button
+          type="button"
+          onClick={onSignOut}
+          title={collapsed ? "Sign out" : undefined}
+          className={cn(item(false), "w-full")}
+        >
+          <LogOutIcon aria-hidden className="size-4 shrink-0" />
+          {label("Sign out")}
+        </button>
+      </div>
+    </div>
   )
 }
 
 /** On a phone the sidebar slides in from the left. */
-function PhoneNav() {
+function PhoneNav({ onSignOut }: { onSignOut: () => void }) {
   const [open, setOpen] = useState(false)
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -214,7 +243,7 @@ function PhoneNav() {
       >
         <MenuIcon />
       </Button>
-      <DialogContent className="top-0 left-0 h-dvh w-72 max-w-[85vw] translate-x-0 translate-y-0 content-start gap-6 rounded-none rounded-r-3xl p-4 pt-5 duration-200 sm:max-w-72 data-open:zoom-in-100 data-open:slide-in-from-left data-closed:zoom-out-100 data-closed:slide-out-to-left">
+      <DialogContent className="top-0 left-0 flex h-dvh w-72 max-w-[85vw] translate-x-0 translate-y-0 flex-col gap-6 rounded-none rounded-r-3xl p-4 pt-5 duration-200 sm:max-w-72 data-open:zoom-in-100 data-open:slide-in-from-left data-closed:zoom-out-100 data-closed:slide-out-to-left">
         <DialogTitle className="sr-only">Admin menu</DialogTitle>
         <span className="flex items-center gap-3 px-1">
           <Logo className="h-9" />
@@ -223,20 +252,46 @@ function PhoneNav() {
             <span className="font-normal text-muted-foreground">admin</span>
           </span>
         </span>
-        <AdminNav onPick={() => setOpen(false)} />
+        <div className="min-h-0 flex-1">
+          <AdminNav onPick={() => setOpen(false)} onSignOut={onSignOut} />
+        </div>
       </DialogContent>
     </Dialog>
   )
 }
 
+const SIDEBAR_KEY = "admin.sidebar"
+
 /** Shows the sign-in form until /api/admin accepts the cookie. */
 export function AdminShell() {
   const [state, setState] = useState<"checking" | "out" | "in">("checking")
+  const [collapsed, setCollapsed] = useState(
+    () => localStorage.getItem(SIDEBAR_KEY) === "collapsed"
+  )
+  const toggle = useCallback(
+    () =>
+      setCollapsed((c) => {
+        localStorage.setItem(SIDEBAR_KEY, c ? "open" : "collapsed")
+        return !c
+      }),
+    []
+  )
   useEffect(() => {
     api("/admin/overview")
       .then(() => setState("in"))
       .catch(() => setState("out"))
   }, [])
+  // Ctrl/Cmd+B folds the sidebar, as in most editors.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === "b" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        toggle()
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [toggle])
 
   if (state === "checking")
     return (
@@ -246,11 +301,26 @@ export function AdminShell() {
     )
   if (state === "out") return <SignIn onIn={() => setState("in")} />
 
+  const signOut = async () => {
+    await api("/admin/logout", { json: {} })
+    setState("out")
+  }
   return (
     <div className="min-h-page">
       <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-md">
-        <div className="flex h-14 items-center gap-2 px-3 sm:px-4 lg:px-6">
-          <PhoneNav />
+        <div className="flex h-14 items-center gap-2 px-3 sm:px-4 lg:px-5">
+          <PhoneNav onSignOut={signOut} />
+          <Button
+            variant="ghost"
+            size="icon"
+            className="hidden size-10 shrink-0 rounded-full text-muted-foreground active:scale-[0.96] lg:inline-flex"
+            aria-label={collapsed ? "Open the sidebar" : "Fold the sidebar"}
+            aria-expanded={!collapsed}
+            title={`${collapsed ? "Open" : "Fold"} the sidebar (Ctrl+B)`}
+            onClick={toggle}
+          >
+            {collapsed ? <PanelLeftOpenIcon /> : <PanelLeftCloseIcon />}
+          </Button>
           <Link
             to="/admin"
             className="flex items-center gap-3 rounded-md outline-offset-4"
@@ -261,23 +331,19 @@ export function AdminShell() {
               <span className="font-normal text-muted-foreground">admin</span>
             </span>
           </Link>
-          <Button
-            variant="ghost"
-            className="ml-auto h-10 shrink-0 gap-2 rounded-full px-3 text-muted-foreground active:scale-[0.96]"
-            onClick={async () => {
-              await api("/admin/logout", { json: {} })
-              setState("out")
-            }}
-          >
-            <LogOutIcon data-icon="inline-start" />
-            <span className="hidden sm:inline">Sign out</span>
-          </Button>
         </div>
       </header>
-      <div className="lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
-        <aside className="hidden border-r lg:block">
-          <div className="sticky top-14 h-[calc(100dvh-3.5rem-var(--footer-space))] overflow-y-auto px-3 py-6">
-            <AdminNav />
+      <div
+        className={cn(
+          "transition-[grid-template-columns] duration-200 ease-soft lg:grid",
+          collapsed
+            ? "lg:grid-cols-[4.5rem_minmax(0,1fr)]"
+            : "lg:grid-cols-[15rem_minmax(0,1fr)]"
+        )}
+      >
+        <aside className="hidden min-w-0 border-r lg:block">
+          <div className="sticky top-14 h-[calc(100dvh-3.5rem-var(--footer-space))] overflow-x-hidden overflow-y-auto px-3 py-6">
+            <AdminNav collapsed={collapsed} onSignOut={signOut} />
           </div>
         </aside>
         <div className="min-w-0 px-5 pt-8 pb-24 sm:px-8 sm:pt-10">
@@ -407,6 +473,7 @@ export function AdminOverview() {
   const [editing, setEditing] = useState<Person | null>(null)
   const [removing, setRemoving] = useState<Removal | null>(null)
   const [adding, setAdding] = useState<true | null>(null)
+  const [downloading, setDownloading] = useState<true | null>(null)
   const [open, setOpen] = useState<Set<string>>(new Set())
   const [exportCat, setExportCat] = useState("")
 
@@ -429,12 +496,22 @@ export function AdminOverview() {
 
   return (
     <main className="flex flex-col gap-10">
-      <header className="animate-rise">
-        <h1 className="font-heading text-4xl tracking-[-0.02em]">Overview</h1>
-        <p className="mt-2 text-[15px] text-muted-foreground tabular-nums">
-          {o.totals.people} {o.totals.people === 1 ? "person" : "people"} added,{" "}
-          {signedUp} signed up, {o.totals.answers} answers so far.
-        </p>
+      <header className="flex animate-rise flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="font-heading text-4xl tracking-[-0.02em]">Overview</h1>
+          <p className="mt-2 text-[15px] text-muted-foreground tabular-nums">
+            {o.totals.people} {o.totals.people === 1 ? "person" : "people"}{" "}
+            added, {signedUp} signed up, {o.totals.answers} answers so far.
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          className="h-10 rounded-full bg-card px-4 active:scale-[0.96]"
+          onClick={() => setDownloading(true)}
+        >
+          <DownloadIcon data-icon="inline-start" />
+          Download answers
+        </Button>
       </header>
 
       <section className="animate-rise" style={rise(1)}>
@@ -501,28 +578,24 @@ export function AdminOverview() {
       </section>
 
       <OverallStats o={o} />
-      <Breakdown o={o} />
+      <Breakdown o={o} onChanged={reload} />
 
-      <section
-        className="grid animate-rise gap-6 lg:grid-cols-2"
-        style={rise(5)}
-      >
-        <CategoryCoverage o={o} onChanged={reload} />
-        <Card className={cn(CARD, "self-start")}>
-          <CardHeader>
-            <CardTitle className="font-heading text-2xl font-normal">
-              Export
-            </CardTitle>
-            <CardDescription>
-              Every question and raw answer, with follow-ups and what the
-              interviewer said.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col items-start gap-3">
+      <ItemDialog item={downloading} onClose={() => setDownloading(null)}>
+        {() => (
+          <>
+            <DialogHeader>
+              <DialogTitle className="font-heading text-2xl font-normal">
+                Download answers
+              </DialogTitle>
+              <DialogDescription>
+                Every question and raw answer, with follow-ups and what the
+                interviewer said.
+              </DialogDescription>
+            </DialogHeader>
             <Select
               value={exportCat}
               onValueChange={setExportCat}
-              aria-label="What to export"
+              aria-label="What to download"
               className="w-full"
               options={[
                 { value: "", label: "All answers" },
@@ -533,10 +606,9 @@ export function AdminOverview() {
               ]}
             />
             <ExportButtons params={{ category_id: exportCat }} />
-          </CardContent>
-        </Card>
-      </section>
-
+          </>
+        )}
+      </ItemDialog>
       <ItemDialog item={adding} onClose={() => setAdding(null)}>
         {() => (
           <AddPerson
@@ -747,6 +819,18 @@ const STATE: Record<Progress, { label: string; tick: string; pill: string }> = {
   },
 }
 
+/** The general interview's sections as ticks: finished first, then started. */
+const sectionTicks = (r: Person, total: number) =>
+  Array.from({ length: total }, (_, i) => ({
+    id: `s${i}`,
+    name: null,
+    state: (i < r.sections_done
+      ? "done"
+      : i < r.sections_started
+        ? "going"
+        : "none") as Progress,
+  }))
+
 const stateOf = (g: WorkGroup | undefined): Progress =>
   !g ? "none" : groupDone(g) ? "done" : "going"
 
@@ -926,17 +1010,22 @@ function PersonRow({
             </div>
           </div>
         </TableCell>
-        <TableCell>
-          <Meter
-            done={r.sections_done}
-            total={partA}
-            label={`${r.sections_done} of ${partA}`}
+        <TableCell className="w-40">
+          <div className="text-sm">
+            <span className="font-medium">{r.sections_done}</span>
+            <span className="text-muted-foreground">
+              {" "}
+              of {partA}
+              {r.sections_started > r.sections_done &&
+                ` · ${r.sections_started - r.sections_done} going`}
+            </span>
+          </div>
+          <Ticks
+            items={sectionTicks(r, partA)}
+            fill
+            className="mt-1.5 w-28"
+            label={`${r.sections_done} of ${partA} general interview sections finished`}
           />
-          {r.sections_started > r.sections_done && (
-            <div className="mt-1 text-xs text-muted-foreground">
-              {r.sections_started - r.sections_done} in progress
-            </div>
-          )}
         </TableCell>
         <TableCell className="w-60">
           <div className="text-sm">
@@ -1171,158 +1260,6 @@ function PersonWork({
   )
 }
 
-/** Which categories people have covered, and a way in to compare their answers. */
-function CategoryCoverage({
-  o,
-  onChanged,
-}: {
-  o: Overview
-  onChanged: () => void
-}) {
-  const navigate = useNavigate()
-  const [names, setNames] = useState("")
-  const [renaming, setRenaming] = useState<Category | null>(null)
-  const [removing, setRemoving] = useState<Removal | null>(null)
-  const started = o.categories.filter((c) => c.started > 0).length
-  return (
-    <Card className={CARD}>
-      <CardHeader>
-        <CardTitle className="font-heading text-2xl font-normal">
-          Categories
-        </CardTitle>
-        <CardDescription className="tabular-nums">
-          {o.categories.length} loaded.{" "}
-          {started === 0
-            ? "Nobody has started one yet."
-            : `${started} started by at least one person.`}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-4">
-        {o.categories.length > 0 && (
-          <ul className="-mx-2 max-h-72 overflow-y-auto">
-            {o.categories.map((c) => (
-              <li
-                key={c.id}
-                className="group/cat flex items-center gap-1 rounded-xl transition-colors hover:bg-muted/70"
-              >
-                <Link
-                  to={`/admin/compare?q=C1&c=${c.id}`}
-                  className="flex min-h-10 min-w-0 flex-1 items-center gap-3 rounded-xl px-2 py-1.5 text-[15px]"
-                >
-                  <span
-                    className={cn(
-                      "size-2 shrink-0 rounded-full",
-                      c.done ? "bg-ok" : c.started ? "bg-brand" : "bg-border"
-                    )}
-                  />
-                  <span className="min-w-0 flex-1 truncate">
-                    {prettyPath(c.name)}
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                    {c.started === 0
-                      ? "–"
-                      : `${c.started} started${c.done ? ` · ${c.done} done` : ""}`}
-                  </span>
-                </Link>
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-9 shrink-0 rounded-full text-muted-foreground opacity-0 group-focus-within/cat:opacity-100 group-hover/cat:opacity-100 focus-visible:opacity-100 data-popup-open:opacity-100 [@media(hover:none)]:opacity-100"
-                        aria-label={`More for ${c.name}`}
-                      />
-                    }
-                  >
-                    <MoreHorizontalIcon />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="min-w-52">
-                    <DropdownMenuItem
-                      onClick={() => navigate(`/admin/compare?q=C1&c=${c.id}`)}
-                    >
-                      <Columns2Icon />
-                      Compare answers
-                    </DropdownMenuItem>
-                    {!c.parent_id && (
-                      <DropdownMenuItem onClick={() => setRenaming(c)}>
-                        <PencilIcon />
-                        Rename…
-                      </DropdownMenuItem>
-                    )}
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      variant="destructive"
-                      onClick={() => setRemoving(removeCategory(c))}
-                    >
-                      <Trash2Icon />
-                      Remove category…
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </li>
-            ))}
-          </ul>
-        )}
-        <details className="group">
-          <summary className="cursor-pointer list-none text-sm text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
-            Add categories by name
-          </summary>
-          <div className="mt-3 flex flex-col items-start gap-3">
-            <Textarea
-              value={names}
-              onChange={(e) => setNames(e.target.value)}
-              rows={3}
-              placeholder="One category per line. Existing names are kept."
-            />
-            <Button
-              className="rounded-full active:scale-[0.96]"
-              disabled={!names.trim()}
-              onClick={async () => {
-                const { added } = await api<{ added: number }>(
-                  "/admin/categories",
-                  { json: { names: names.split("\n") } }
-                )
-                setNames("")
-                onChanged()
-                toast.success(
-                  `${added} ${added === 1 ? "category" : "categories"} added`
-                )
-              }}
-            >
-              Add categories
-            </Button>
-          </div>
-        </details>
-      </CardContent>
-      <ItemDialog item={renaming} onClose={() => setRenaming(null)}>
-        {(category) => (
-          <RenameCategory
-            category={category}
-            onClose={() => setRenaming(null)}
-            onDone={() => {
-              setRenaming(null)
-              onChanged()
-            }}
-          />
-        )}
-      </ItemDialog>
-      <ItemDialog item={removing} onClose={() => setRemoving(null)}>
-        {(removal) => (
-          <ConfirmRemove
-            removal={removal}
-            onClose={() => setRemoving(null)}
-            onDone={() => {
-              setRemoving(null)
-              onChanged()
-            }}
-          />
-        )}
-      </ItemDialog>
-    </Card>
-  )
-}
-
 export const plural = (n: number, word: string) =>
   `${n} ${word}${n === 1 ? "" : "s"}`
 
@@ -1466,7 +1403,7 @@ function EditPerson({
   )
 }
 
-function RenameCategory({
+export function RenameCategory({
   category: c,
   onClose,
   onDone,
@@ -1550,7 +1487,7 @@ const removePerson = (r: Person): Removal => ({
     : undefined,
 })
 
-const removeCategory = (c: Category): Removal => ({
+export const removeCategory = (c: Category): Removal => ({
   name: c.name,
   path: `/admin/categories/${c.id}`,
   action: "Remove category",
