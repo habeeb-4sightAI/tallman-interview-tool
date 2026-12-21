@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   ArrowLeftIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -9,18 +10,26 @@ import {
   CornerDownRightIcon,
   DownloadIcon,
   FileTextIcon,
+  FolderTreeIcon,
   KeyRoundIcon,
+  LayoutDashboardIcon,
+  ListChecksIcon,
   LogOutIcon,
   MailIcon,
+  MenuIcon,
   MicIcon,
   MoreHorizontalIcon,
+  NotebookTextIcon,
   PencilIcon,
   PlusIcon,
+  ScrollTextIcon,
   SendIcon,
+  Settings2Icon,
   Trash2Icon,
   TriangleAlertIcon,
+  type LucideIcon,
 } from "lucide-react"
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useState, type ReactNode } from "react"
 import {
   Link,
   NavLink,
@@ -116,17 +125,113 @@ export const shortDate = (iso: string | null) => {
     : d.toLocaleDateString("en-US", { month: "short", day: "numeric" })
 }
 
+/** The admin pages, grouped; the sidebar and the phone menu both list them. */
+const NAV: {
+  title?: string
+  links: { to: string; label: string; icon: LucideIcon; end?: boolean }[]
+}[] = [
+  {
+    links: [
+      { to: "/admin", label: "Overview", icon: LayoutDashboardIcon, end: true },
+    ],
+  },
+  {
+    title: "Review answers",
+    links: [
+      { to: "/admin/compare", label: "Compare", icon: Columns2Icon },
+      { to: "/admin/summaries", label: "Summaries", icon: NotebookTextIcon },
+    ],
+  },
+  {
+    title: "Set up the interview",
+    links: [
+      { to: "/admin/questions", label: "Questions", icon: ListChecksIcon },
+      { to: "/admin/categories", label: "Categories", icon: FolderTreeIcon },
+      { to: "/admin/prompt", label: "Prompt", icon: ScrollTextIcon },
+    ],
+  },
+  {
+    title: "System",
+    links: [
+      { to: "/admin/activity", label: "Activity", icon: ActivityIcon },
+      { to: "/admin/settings", label: "Settings", icon: Settings2Icon },
+    ],
+  },
+]
+
+function AdminNav({ onPick }: { onPick?: () => void }) {
+  const { pathname } = useLocation()
+  return (
+    <nav aria-label="Admin" className="flex flex-col gap-6">
+      {NAV.map((group, i) => (
+        <div key={i} className="flex flex-col gap-0.5">
+          {group.title && (
+            <p className="px-3 pb-1.5 text-xs font-medium text-muted-foreground">
+              {group.title}
+            </p>
+          )}
+          {group.links.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              onClick={onPick}
+              className={({ isActive }) =>
+                cn(
+                  "group/nav flex h-10 items-center gap-3 rounded-xl px-3 text-sm transition-[background-color,color,box-shadow,scale] duration-150 active:scale-[0.96]",
+                  // A person's transcript is part of the overview.
+                  isActive ||
+                    (to === "/admin" && pathname.startsWith("/admin/rep/"))
+                    ? "bg-card font-medium text-foreground shadow-card"
+                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+                )
+              }
+            >
+              <Icon
+                aria-hidden
+                className="size-4 shrink-0 group-aria-[current=page]/nav:text-brand"
+              />
+              {label}
+            </NavLink>
+          ))}
+        </div>
+      ))}
+    </nav>
+  )
+}
+
+/** On a phone the sidebar slides in from the left. */
+function PhoneNav() {
+  const [open, setOpen] = useState(false)
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-10 shrink-0 rounded-full text-muted-foreground active:scale-[0.96] lg:hidden"
+        aria-label="Menu"
+        onClick={() => setOpen(true)}
+      >
+        <MenuIcon />
+      </Button>
+      <DialogContent className="top-0 left-0 h-dvh w-72 max-w-[85vw] translate-x-0 translate-y-0 content-start gap-6 rounded-none rounded-r-3xl p-4 pt-5 duration-200 sm:max-w-72 data-open:zoom-in-100 data-open:slide-in-from-left data-closed:zoom-out-100 data-closed:slide-out-to-left">
+        <DialogTitle className="sr-only">Admin menu</DialogTitle>
+        <span className="flex items-center gap-3 px-1">
+          <Logo className="h-9" />
+          <span className="text-sm font-medium tracking-tight">
+            Discovery{" "}
+            <span className="font-normal text-muted-foreground">admin</span>
+          </span>
+        </span>
+        <AdminNav onPick={() => setOpen(false)} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 /** Shows the sign-in form until /api/admin accepts the cookie. */
 export function AdminShell() {
   const [state, setState] = useState<"checking" | "out" | "in">("checking")
-  const { pathname } = useLocation()
-  const navRef = useRef<HTMLElement>(null)
-  // On a phone the nav scrolls sideways: keep the current page's link in view.
-  useEffect(() => {
-    navRef.current
-      ?.querySelector("[aria-current=page]")
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" })
-  }, [pathname, state])
   useEffect(() => {
     api("/admin/overview")
       .then(() => setState("in"))
@@ -141,57 +246,24 @@ export function AdminShell() {
     )
   if (state === "out") return <SignIn onIn={() => setState("in")} />
 
-  const nav = ({ isActive }: { isActive: boolean }) =>
-    cn(
-      "shrink-0 rounded-full px-3 py-2 whitespace-nowrap transition-[background-color,color,scale] duration-150 hover:text-foreground active:scale-[0.96] sm:px-3.5",
-      isActive && "bg-muted text-foreground"
-    )
   return (
     <div className="min-h-page">
-      <header className="sticky top-0 z-20 border-b bg-background/80 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-6xl items-center gap-4 px-5 text-sm sm:gap-6 sm:px-8">
+      <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-md">
+        <div className="flex h-14 items-center gap-2 px-3 sm:px-4 lg:px-6">
+          <PhoneNav />
           <Link
             to="/admin"
             className="flex items-center gap-3 rounded-md outline-offset-4"
           >
             <Logo className="h-9" />
-            <span className="hidden text-sm font-medium tracking-tight sm:inline">
+            <span className="text-sm font-medium tracking-tight">
               Discovery{" "}
               <span className="font-normal text-muted-foreground">admin</span>
             </span>
           </Link>
-          <nav
-            ref={navRef}
-            className="flex min-w-0 flex-1 scroll-px-5 [scrollbar-width:none] gap-1 overflow-x-auto [mask-image:linear-gradient(to_right,#000_calc(100%-1.25rem),transparent)] pr-5 text-muted-foreground sm:[mask-image:none] sm:pr-0 [&::-webkit-scrollbar]:hidden"
-          >
-            <NavLink to="/admin" end className={nav}>
-              Overview
-            </NavLink>
-            <NavLink to="/admin/compare" className={nav}>
-              Compare
-            </NavLink>
-            <NavLink to="/admin/questions" className={nav}>
-              Questions
-            </NavLink>
-            <NavLink to="/admin/categories" className={nav}>
-              Categories
-            </NavLink>
-            <NavLink to="/admin/summaries" className={nav}>
-              Summaries
-            </NavLink>
-            <NavLink to="/admin/prompt" className={nav}>
-              Prompt
-            </NavLink>
-            <NavLink to="/admin/settings" className={nav}>
-              Settings
-            </NavLink>
-            <NavLink to="/admin/activity" className={nav}>
-              Activity
-            </NavLink>
-          </nav>
           <Button
             variant="ghost"
-            className="h-10 shrink-0 gap-2 rounded-full px-3 text-muted-foreground"
+            className="ml-auto h-10 shrink-0 gap-2 rounded-full px-3 text-muted-foreground active:scale-[0.96]"
             onClick={async () => {
               await api("/admin/logout", { json: {} })
               setState("out")
@@ -202,8 +274,17 @@ export function AdminShell() {
           </Button>
         </div>
       </header>
-      <div className="mx-auto max-w-6xl px-5 pt-8 pb-24 sm:px-8 sm:pt-10">
-        <Outlet />
+      <div className="lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
+        <aside className="hidden border-r lg:block">
+          <div className="sticky top-14 h-[calc(100dvh-3.5rem-var(--footer-space))] overflow-y-auto px-3 py-6">
+            <AdminNav />
+          </div>
+        </aside>
+        <div className="min-w-0 px-5 pt-8 pb-24 sm:px-8 sm:pt-10">
+          <div className="mx-auto max-w-6xl">
+            <Outlet />
+          </div>
+        </div>
       </div>
     </div>
   )
