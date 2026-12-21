@@ -373,7 +373,8 @@ class LoginIn(BaseModel):
 @app.post("/api/admin/login")
 async def admin_login(body: LoginIn, response: Response):
     key = os.environ.get("ADMIN_KEY", "")
-    if not key or not hmac.compare_digest(body.key, key):
+    # Pasted keys often carry a space or line break at either end; no real key has one.
+    if not key or not hmac.compare_digest(body.key.strip().encode(), key.strip().encode()):
         raise HTTPException(401, "Wrong key")
     logbook.as_actor("admin")
     response.set_cookie("tallman_admin", _admin_cookie(), httponly=True, samesite="strict", max_age=60 * 60 * 24 * 14)
@@ -399,6 +400,13 @@ async def _note_name(collection: str, q: dict, field: str) -> None:
 async def admin_activity(days: int = 30):
     """AI usage by purpose over the last `days` days, and the latest changes."""
     return await admin.activity(max(1, min(days, 365)))
+
+
+@app.get("/api/admin/logs/{kind}", dependencies=adm)
+async def admin_logs(kind: Literal["changes", "ai"], days: int = 30, who: str = "", what: str = "", result: str = "",
+                     q: str = "", page: int = 1):
+    """One page of the change log or the AI call log, filtered."""
+    return await admin.logs(kind, max(1, min(days, 365)), who, what, result, q[:100], max(1, page))
 
 
 @app.get("/api/admin/overview", dependencies=adm)

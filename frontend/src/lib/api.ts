@@ -152,8 +152,27 @@ export type Overview = {
     answered: number
     avg_words: number | null
     over25: number | null
+    /** Every answer, follow-ups included. */
+    answers: number
+    /** Percent of answers spoken. */
+    voice: number | null
+    /** Categories and subcategories they answered in, in sheet order. */
+    categories: {
+      id: string
+      /** Its own name; `parent` is its category's when it is a subcategory. */
+      name: string
+      parent_id: string | null
+      parent: string | null
+      done: boolean
+      answers: number
+      last_at: string | null
+    }[]
+    /** The sitting of their newest answer. */
+    latest: { title: string; status: string; at: string } | null
   }[]
   part_a: number
+  /** How many subcategories each category has, by category id. */
+  sub_counts: Record<string, number>
   /** A subcategory's name starts with its category's: "Cover Up › Rubber Line Hose". */
   categories: {
     id: string
@@ -235,8 +254,19 @@ export type RepDetail = {
   role: string | null
   email: string | null
   last_active_at: string | null
+  /** "general", then every top category id in sheet order. */
+  group_order: string[]
+  /** Every subcategory of each category they worked in, answered or not, in sheet order. */
+  subcategories: Record<string, { id: string; name: string }[]>
   sessions: {
     id: string
+    /** The compartment it files under: "general" or its top category's id. */
+    group: string
+    group_name: string
+    /** The subcategory's own name; null for a whole-category sitting. */
+    sub_name: string | null
+    /** The general interview section ("G3"); null in a category. */
+    section: string | null
     title: string
     /** null for a general interview section. */
     category_id: string | null
