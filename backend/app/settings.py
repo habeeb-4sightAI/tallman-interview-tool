@@ -127,7 +127,9 @@ GROUPS = [
     ]},
     {"id": "models", "title": "AI models",
      "note": "OpenRouter model ids. With a wrong id the interviewer falls back to plain questions and voice stops working, "
-             "so change one at a time and try it.", "fields": [
+             "so change one at a time and try it. Once the server has Azure AI Foundry set up (AZURE_FOUNDRY_* in its "
+             ".env), the interviewer, summaries, stories and Ask use its Claude deployment instead and these two ids "
+             "are not used; speech to text and voice stay on OpenRouter.", "fields": [
          {"key": "model.interviewer", "label": "Interviewer", "type": "text", "env": "DECISION_MODEL",
           "hint": "Reads each answer and words the reply. Needs JSON schema output.", "default": "anthropic/claude-haiku-5.5"},
          {"key": "model.summary", "label": "Summaries", "type": "text",

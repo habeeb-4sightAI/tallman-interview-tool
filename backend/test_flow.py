@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 os.environ["MONGODB_URI"] = "mongodb://127.0.0.1:27017"  # always local, never the database named in .env
 os.environ["MONGODB_DB"] = "tallman_discovery_selftest"
 os.environ["ADMIN_KEY"] = "selftest-key"
+os.environ["AZURE_FOUNDRY_API_KEY"] = ""  # never the Foundry key in .env: the Foundry check below brings its own
 
 import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -73,6 +74,7 @@ for real in ["Fall Protection.", "Crimpers and cutters", "Fall protection, climb
              "I've been at Tallman five years.", "They called about a harness."]:
     assert not ai.echoes_vocabulary(real, VOCAB), real
 
+REAL_CONVERSE, REAL_WRITE = ai.converse, ai.write  # the Foundry check calls the real ones
 ai.converse = fake_converse
 
 
@@ -101,7 +103,7 @@ class Browser:
     """A second browser on the same client: its own cookie jar, swapped in per request."""
 
     def __init__(self, c):
-        self.c, self.jar = c, httpx.Cookies()
+        self.c, self.jar = c, type(c.cookies)()  # httpx's or httpx2's, whichever the test client uses
 
     def _call(self, method, *a, **k):
         saved = self.c.cookies
@@ -1410,6 +1412,62 @@ with TestClient(app) as c:
     assert bad["total"] == a["changes_failed"] and all(x["status"] >= 400 for x in bad["items"])
     assert c.get("/api/admin/logs/changes?days=7&q=no-such-thing.*").json()["total"] == 0, "search is plain text"
     assert c.get("/api/admin/logs/other").status_code == 422 and noadm.get("/api/admin/logs/ai").status_code == 401
+
+    # ── Azure Foundry: once set up, text calls go there, with its deployment and the Claude request shape ──
+    import httpx2
+    from anthropic import AsyncAnthropicFoundry
+
+    assert ai.foundry_model() is None, "not set up: text stays on OpenRouter"
+    sent = []
+
+    def foundry(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.content)
+        sent.append((req.url.path, req.headers.get("api-key") or req.headers.get("x-api-key"), body))
+        if body["messages"][0]["content"] == "refuse":
+            return httpx2.Response(200, json={"id": "msg_r", "type": "message", "role": "assistant", "model": body["model"],
+                                              "content": [], "stop_reason": "refusal", "stop_sequence": None,
+                                              "usage": {"input_tokens": 5, "output_tokens": 0}})
+        text = (json.dumps({"kind": "answer", "say": "Got it.", "follow_up": "Which cutter? And why?", "fact": "none"})
+                if "format" in body.get("output_config", {}) else "A summary.")
+        return httpx2.Response(200, json={"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+                                          "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                                          "stop_sequence": None, "usage": {"input_tokens": 1000, "output_tokens": 100}})
+
+    os.environ |= {"AZURE_FOUNDRY_API_KEY": "test-key", "AZURE_FOUNDRY_MODEL": "claude-haiku-5-5",
+                   "AZURE_FOUNDRY_PROJECT_ENDPOINT": "https://res.services.ai.azure.com/api/projects/proj"}
+    ai._foundry = None
+    built = ai._foundry_client()
+    assert str(built.base_url) == "https://res.services.ai.azure.com/anthropic/", built.base_url
+    ai._foundry = AsyncAnthropicFoundry(api_key="test-key", base_url=str(built.base_url),
+                                        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(foundry)))
+    tdb.usage.delete_many({})
+
+    async def via_foundry():
+        turn = await REAL_CONVERSE("Q?", "Q?", [], "Mostly cutters.", None, False, 1, model="anthropic/x", never_say=[])
+        text = await REAL_WRITE("system", "user", model="anthropic/y", purpose="summary")
+        with contextlib.suppress(RuntimeError):
+            await REAL_WRITE("system", "refuse", model="anthropic/y", purpose="ask")
+            raise AssertionError("a refusal must not pass as text")
+        return turn, text
+
+    try:
+        turn_out, text_out = c.portal.call(via_foundry)
+    finally:
+        for k in ("AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_MODEL", "AZURE_FOUNDRY_PROJECT_ENDPOINT"):
+            os.environ.pop(k, None)
+        ai._foundry = None
+    assert turn_out == {"kind": "answer", "say": "Got it.", "follow_up": "Which cutter?", "fact": "none"}, "still checked"
+    assert text_out == "A summary."
+    path, key, body = sent[0]
+    assert (path, key, body["model"], body["max_tokens"]) == ("/anthropic/v1/messages", "test-key", "claude-haiku-5-5", 500)
+    assert "temperature" not in body and body["thinking"] == {"type": "disabled"}, "Haiku 5.5 takes neither"
+    assert body["output_config"]["format"] == {"type": "json_schema", "schema": ai.CONVERSE_SCHEMA}
+    assert sent[1][2]["output_config"] == {"effort": "low"} and sent[1][2]["system"] == "system"
+    use = {u["purpose"]: u for u in tdb.usage.find()}
+    assert (use["summary"]["model"], use["summary"]["tokens_in"], use["summary"]["tokens_out"]) == ("claude-haiku-5-5", 1000, 100)
+    assert use["summary"]["cost"] == 0.00015 and use["summary"]["status"] == 200 and "error" not in use["summary"]
+    assert use["ask"]["error"] == "RuntimeError: Azure Foundry stopped: refusal", use["ask"]
+    assert ai.foundry_model() is None
 
     # A restart undoes nothing.
     assert put({"say.repeat": "Sure thing."}).json()["ok"]

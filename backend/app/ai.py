@@ -1,5 +1,7 @@
-"""OpenRouter calls: the interviewer's turn (converse), speech-to-text, and text-to-speech for voice mode.
+"""Model calls: the interviewer's turn (converse), plain text (write), speech-to-text and text-to-speech for voice mode.
 
+Text goes to Claude on Azure AI Foundry once its key and endpoint are set (AZURE_FOUNDRY_*), else to OpenRouter.
+Speech-to-text and voice stay on OpenRouter.
 No database access here: model ids, the voice and the never-say words come in as arguments (from settings).
 Every call is metered: `on_usage`, when the app sets it, gets one record per call (see logbook.usage).
 """
@@ -11,8 +13,11 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import httpx
+from anthropic import AsyncAnthropicFoundry
+from anthropic.types import Message
 
 OPENROUTER = "https://openrouter.ai/api/v1"
 
@@ -25,7 +30,12 @@ async def _metered(purpose: str, model: str, **extra):
     rec: dict = {"purpose": purpose, "model": model, **extra}
     t0 = time.monotonic()
 
-    def read(r: httpx.Response) -> None:
+    def read(r: httpx.Response | Message) -> None:
+        if isinstance(r, Message):  # Azure Foundry: tokens from the reply, cost from the list price
+            u = r.usage
+            rec.update(status=200, generation_id=r.id, tokens_in=u.input_tokens, tokens_out=u.output_tokens,
+                       cost=_price(model, u.input_tokens, u.output_tokens))
+            return
         rec["status"] = r.status_code
         try:
             j = r.json() if "json" in r.headers.get("content-type", "") else {}
@@ -39,6 +49,7 @@ async def _metered(purpose: str, model: str, **extra):
         yield read
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"[:500]
+        rec.setdefault("status", getattr(e, "status_code", None))
         raise
     finally:
         rec["ms"] = round((time.monotonic() - t0) * 1000)
@@ -48,6 +59,49 @@ async def _metered(purpose: str, model: str, **extra):
 
 def _headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {os.environ.get('OPENROUTER_API_KEY', '')}"}
+
+
+# ── Claude on Azure AI Foundry ──
+# Once AZURE_FOUNDRY_API_KEY and AZURE_FOUNDRY_PROJECT_ENDPOINT are set, every text call (the interviewer, summaries,
+# stories, Ask) goes to the AZURE_FOUNDRY_MODEL deployment, whatever model id the settings name.
+
+# US dollars per million tokens in and out, at Anthropic's list price (Foundry bills the same). Keyed by deployment name.
+# ponytail: prompts over 100K tokens cost more on Haiku 5.5; ours are a few thousand. Add custom deployment names here.
+PRICES = {"claude-haiku-5-5": (0.10, 0.50)}
+
+_foundry: AsyncAnthropicFoundry | None = None  # made on first use; tests put their own here
+
+
+def foundry_model() -> str | None:
+    """The Foundry deployment text calls go to, or None while Foundry isn't set up (they go to OpenRouter)."""
+    if os.environ.get("AZURE_FOUNDRY_API_KEY") and os.environ.get("AZURE_FOUNDRY_PROJECT_ENDPOINT"):
+        return os.environ.get("AZURE_FOUNDRY_MODEL") or "claude-haiku-5-5"
+    return None
+
+
+def _foundry_client() -> AsyncAnthropicFoundry:
+    global _foundry
+    if _foundry is None:
+        # Any URL of the resource will do (project endpoint, target URI): Claude lives at its host's /anthropic/.
+        u = urlsplit(os.environ["AZURE_FOUNDRY_PROJECT_ENDPOINT"])
+        _foundry = AsyncAnthropicFoundry(api_key=os.environ["AZURE_FOUNDRY_API_KEY"],
+                                         base_url=f"{u.scheme}://{u.netloc}/anthropic/")
+    return _foundry
+
+
+def _price(model: str, tokens_in: int, tokens_out: int) -> float | None:
+    p = PRICES.get(model)
+    return round((tokens_in * p[0] + tokens_out * p[1]) / 1e6, 8) if p else None
+
+
+def _text(msg: Message) -> str:
+    """The reply's text, or an error when it was cut short, refused or empty."""
+    if msg.stop_reason != "end_turn":
+        raise RuntimeError(f"Azure Foundry stopped: {msg.stop_reason}")
+    text = "".join(b.text for b in msg.content if b.type == "text").strip()
+    if not text:
+        raise RuntimeError("The model returned no text")
+    return text
 
 
 # TLMN-SPEC-001 §6.6. The model works out what the person meant and words one line;
@@ -161,6 +215,21 @@ async def converse(question: str, main_question: str, thread: list[tuple[str, st
                    system: str | None = None, earlier: list[tuple[str, str]] = (), left_out: bool = False) -> dict:
     """What the person meant and what to say back: {"kind", "say", "follow_up", "fact"}, checked in code."""
     user = turn_message(question, main_question, thread, latest, category, thin, follow_ups_left, earlier, left_out)
+    if fm := foundry_model():
+        async with _metered("interviewer", fm) as read:
+            msg = await _foundry_client().with_options(timeout=10, max_retries=1).messages.create(
+                model=fm,
+                max_tokens=500,
+                system=system or SYSTEM,
+                messages=[{"role": "user", "content": user}],
+                # A quick turn, so no thinking (Haiku 5.5 allows that at effort high or below) and no temperature
+                # (it rejects anything but the default).
+                thinking={"type": "disabled"},
+                output_config={"effort": "low", "format": {"type": "json_schema", "schema": CONVERSE_SCHEMA}},
+            )
+            read(msg)
+            out = json.loads(_text(msg))
+        return _checked(out, never_say)
     async with _metered("interviewer", model) as read, httpx.AsyncClient(timeout=10) as client:
         r = await client.post(
             f"{OPENROUTER}/chat/completions",
@@ -381,6 +450,14 @@ PROMPTS = {"interviewer": SYSTEM, "summary": SUMMARY, "story": STORY, "ask": ASK
 
 async def write(system: str, user: str, *, model: str, max_tokens: int = 6000, purpose: str = "write") -> str:
     """Plain text from the model: a summary, or an answer from summaries."""
+    if fm := foundry_model():
+        async with _metered(purpose, fm) as read:
+            msg = await _foundry_client().with_options(timeout=180).messages.create(
+                model=fm, max_tokens=max_tokens, system=system, messages=[{"role": "user", "content": user}],
+                output_config={"effort": "low"},
+            )
+            read(msg)
+            return _text(msg)
     async with _metered(purpose, model) as read:
         async with httpx.AsyncClient(timeout=180) as client:
             r = await client.post(f"{OPENROUTER}/chat/completions", headers=_headers(), json={
